@@ -1,7 +1,6 @@
 -- ============================================================================
--- ROBLOX CHESS AI ASSISTANT — UNIVERSAL STOCKFISH EDITION (V2)
--- Tương thích Delta Executor | Hỗ trợ mọi bàn cờ 3D/2D (có tên & không tên)
--- Kiến trúc 10 Module độc lập | MultiPV Top 3 | Chống lag & Chống kẹt FEN
+-- ROBLOX CHESS AI ASSISTANT — UNIVERSAL STOCKFISH EDITION (V3 - FIXED)
+-- Tương thích Delta Executor | Hỗ trợ mọi bàn cờ 3D & 2D | MultiPV Top 3
 -- ============================================================================
 
 if not game:IsLoaded() then
@@ -12,13 +11,19 @@ if type(_G.RobloxChessAssistantCleanup) == "function" then
     pcall(_G.RobloxChessAssistantCleanup)
 end
 
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local TweenService = game:GetService("TweenService")
-local HttpService = game:GetService("HttpService")
-local GuiService = game:GetService("GuiService")
-local Workspace = game:GetService("Workspace")
+local function GetSafeService(name)
+    local ok, s = pcall(function() return game:GetService(name) end)
+    if ok and s then return s end
+    return nil
+end
+
+local Players = GetSafeService("Players")
+local RunService = GetSafeService("RunService")
+local UserInputService = GetSafeService("UserInputService")
+local TweenService = GetSafeService("TweenService")
+local HttpService = GetSafeService("HttpService")
+local GuiService = GetSafeService("GuiService")
+local Workspace = GetSafeService("Workspace") or workspace
 
 local LocalPlayer = Players.LocalPlayer
 while not LocalPlayer do
@@ -26,6 +31,22 @@ while not LocalPlayer do
     LocalPlayer = Players.LocalPlayer
 end
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local function GetSafeGuiParent()
+    if type(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and hui then return hui end
+    end
+    local okCg, cg = pcall(function() return game:GetService("CoreGui") end)
+    if okCg and cg then return cg end
+    return PlayerGui
+end
+
+local ActiveConnections = {}
+local function TrackConn(c)
+    if c then ActiveConnections[#ActiveConnections + 1] = c end
+    return c
+end
 
 local Modules = {}
 
@@ -40,17 +61,16 @@ Modules.Configuration = {
     BoardRotation = 0,     -- 0 = 0°, 1 = 90°, 2 = 180°, 3 = 270°
     TurnOverride = "AUTO", -- "AUTO", "w", "b"
 
-    -- Stockfish Bridge (Tự động chuyển tầng: Local -> Lichess MultiPV -> Stockfish.online -> Embedded Luau)
-    BridgeMode = "AUTO",   -- "AUTO", "LOCAL_BRIDGE", "CLOUD_API", "EMBEDDED_LUA"
+    -- "AUTO" (Lichess -> Stockfish.online -> Luau), "LOCAL" (127.0.0.1:8080), "LUA" (Offline)
+    BridgeMode = "AUTO",
     LocalBridgeUrl = "http://127.0.0.1:8080/analyze",
     LichessCloudUrl = "https://lichess.org/api/cloud-eval",
     StockfishOnlineUrl = "https://stockfish.online/api/s/v2.php",
 
-    -- Thông số phân tích & hiệu năng
     Depth = 12,
-    MoveTimeMs = 1000,
+    MoveTimeMs = 1100,
     MultiPV = 3,
-    ScanInterval = 0.35,
+    ScanInterval = 0.4,
     MaxCacheEntries = 80,
 
     ArrowColors = {
@@ -61,7 +81,7 @@ Modules.Configuration = {
 }
 
 -- ============================================================================
--- MODULE 1: CHESS BOARD DETECTOR (UNIVERSAL 3D & 2D + NEAREST BOARD)
+-- MODULE 1: CHESS BOARD DETECTOR (3D NAMED / 3D GRID / 3D SURFACE / 2D / PICK)
 -- ============================================================================
 Modules.ChessBoardDetector = (function()
     local Detector = {}
@@ -69,7 +89,7 @@ Modules.ChessBoardDetector = (function()
     local BOARD_KEYWORDS = {"chess", "board", "checker", "tile", "square", "grid", "table"}
     local SQUARE_PATTERN = "^[a-hA-H][1-8]$"
 
-    local function getReferencePosition()
+    local function getRefPos()
         local char = LocalPlayer.Character
         local root = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChildWhichIsA("BasePart"))
         if root then return root.Position end
@@ -77,7 +97,7 @@ Modules.ChessBoardDetector = (function()
         return cam and cam.CFrame.Position or Vector3.new(0, 0, 0)
     end
 
-    local function hasKeyword(name)
+    local function hasBoardKeyword(name)
         local lower = string.lower(name)
         for _, kw in ipairs(BOARD_KEYWORDS) do
             if string.find(lower, kw, 1, true) then return true end
@@ -85,7 +105,27 @@ Modules.ChessBoardDetector = (function()
         return false
     end
 
-    -- Phép xoay ma trận 8x8 thuận/nghịch giữa ô vật lý và tọa độ bàn cờ
+    local function isGuiActuallyVisible(guiObj)
+        local cur = guiObj
+        while cur do
+            if cur:IsA("ScreenGui") then
+                return cur.Enabled
+            elseif cur:IsA("GuiObject") then
+                if not cur.Visible then return false end
+            end
+            cur = cur.Parent
+        end
+        return false
+    end
+
+    local function getPartOrModelPart(obj)
+        if obj:IsA("BasePart") then return obj end
+        if obj:IsA("Model") then
+            return obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
+        end
+        return nil
+    end
+
     function Detector.PhysicalToLogical(pr, pf, rot)
         if rot == 1 then return 9 - pf, pr
         elseif rot == 2 then return 9 - pr, 9 - pf
@@ -102,46 +142,46 @@ Modules.ChessBoardDetector = (function()
         return r, f
     end
 
-    -- Tính Bounding Box 3D cho một danh sách BasePart ô cờ
     local function build3DBounds(tileParts)
         local minX, maxX = math.huge, -math.huge
         local minY, maxY = math.huge, -math.huge
         local minZ, maxZ = math.huge, -math.huge
         local tileSet = {}
-        local avgTileSize = 2
-
         local sumSize = 0
+
         for _, p in ipairs(tileParts) do
             tileSet[p] = true
             local pos = p.Position
             local half = p.Size * 0.5
-            if pos.X - half.X < minX then minX = pos.X - half.X end
-            if pos.X + half.X > maxX then maxX = pos.X + half.X end
+            local spanX = math.max(half.X, half.Z)
+            if pos.X - spanX < minX then minX = pos.X - spanX end
+            if pos.X + spanX > maxX then maxX = pos.X + spanX end
             if pos.Y - half.Y < minY then minY = pos.Y - half.Y end
             if pos.Y + half.Y > maxY then maxY = pos.Y + half.Y end
-            if pos.Z - half.Z < minZ then minZ = pos.Z - half.Z end
-            if pos.Z + half.Z > maxZ then maxZ = pos.Z + half.Z end
+            if pos.Z - spanX < minZ then minZ = pos.Z - spanX end
+            if pos.Z + spanX > maxZ then maxZ = pos.Z + spanX end
             sumSize = sumSize + (p.Size.X + p.Size.Z) * 0.5
         end
-        if #tileParts > 0 then avgTileSize = sumSize / #tileParts end
 
+        local avgTile = (#tileParts > 0) and (sumSize / #tileParts) or 2.5
         local sizeX = math.max(maxX - minX, 4)
         local sizeZ = math.max(maxZ - minZ, 4)
         local surfaceY = maxY
-        local boxHeight = math.clamp(avgTileSize * 4.5, 6, 18)
-        local center = Vector3.new((minX + maxX) * 0.5, surfaceY + boxHeight * 0.5 - 0.2, (minZ + maxZ) * 0.5)
+        local boxH = math.clamp(avgTile * 5, 6, 20)
+        local center = Vector3.new((minX + maxX) * 0.5, surfaceY + boxH * 0.5 - 0.3, (minZ + maxZ) * 0.5)
 
         return {
+            MinX = minX, MaxX = maxX,
+            MinZ = minZ, MaxZ = maxZ,
             Center = center,
             SurfaceY = surfaceY,
-            TileSize = avgTileSize,
+            TileSize = avgTile,
             TileSet = tileSet,
             BoxCFrame = CFrame.new(center),
-            BoxSize = Vector3.new(sizeX + avgTileSize * 0.4, boxHeight, sizeZ + avgTileSize * 0.4)
+            BoxSize = Vector3.new(sizeX + avgTile * 0.6, boxH, sizeZ + avgTile * 0.6)
         }
     end
 
-    -- Xây dựng lưới 8x8 có hướng chuẩn từ 64 ô 3D bất kỳ (kể cả khi bàn xoay chéo)
     local function buildGeometric3DGrid(tiles)
         local refCF = tiles[1].CFrame
         local forward = Vector3.new(refCF.LookVector.X, 0, refCF.LookVector.Z)
@@ -150,77 +190,167 @@ Modules.ChessBoardDetector = (function()
         local right = forward:Cross(Vector3.new(0, 1, 0)).Unit
 
         local projected = {}
-        for _, t in ipairs(tiles) do
+        for i = 1, 64 do
+            local t = tiles[i]
             local pos = t.Position
-            table.insert(projected, {
-                Part = t,
-                U = pos:Dot(right),
-                V = pos:Dot(forward)
-            })
+            projected[i] = {Part = t, U = pos:Dot(right), V = pos:Dot(forward)}
         end
 
-        -- Sắp xếp theo trục V (Rank 1 -> Rank 8)
         table.sort(projected, function(a, b) return a.V < b.V end)
 
         local gridTiles = {}
         for r = 1, 8 do
             local row = {}
-            for i = 1, 8 do
-                row[i] = projected[(r - 1) * 8 + i]
-            end
-            -- Sắp xếp từng hàng theo trục U (File a -> File h)
+            for i = 1, 8 do row[i] = projected[(r - 1) * 8 + i] end
             table.sort(row, function(a, b) return a.U < b.U end)
             gridTiles[r] = {}
-            for f = 1, 8 do
-                gridTiles[r][f] = row[f].Part
-            end
+            for f = 1, 8 do gridTiles[r][f] = row[f].Part end
         end
-
         return gridTiles
     end
 
-    -- Chiến lược 1 & 2: Quét một lượt tuyến tính O(N) tìm tất cả bàn cờ 3D có tên và không tên
-    local function detectBest3DBoard()
-        local refPos = getReferencePosition()
-        local namedGroups = {}
-        local flatGroups = {}
+    -- Gom nhóm 64 ô từ một cụm container (hỗ trợ cả ô trực tiếp lẫn chia 8 folder hàng)
+    local function tryBuildBoardFromContainer(container)
+        local namedSquares = {}
+        local namedList = {}
+        local namedCount = 0
+        local flatParts = {}
 
-        for _, obj in ipairs(Workspace:GetDescendants()) do
-            if obj:IsA("BasePart") then
-                local parent = obj.Parent
-                if parent and parent ~= Workspace then
-                    -- Gom nhóm theo tên tọa độ a1..h8
-                    if string.match(obj.Name, SQUARE_PATTERN) then
-                        local grp = namedGroups[parent]
-                        if not grp then
-                            grp = {Squares = {}, List = {}, Count = 0}
-                            namedGroups[parent] = grp
-                        end
-                        local coord = string.lower(obj.Name)
-                        if not grp.Squares[coord] then
-                            grp.Squares[coord] = obj
-                            grp.List[#grp.List + 1] = obj
-                            grp.Count = grp.Count + 1
-                        end
+        for _, d in ipairs(container:GetDescendants()) do
+            if string.match(d.Name, SQUARE_PATTERN) then
+                local p = getPartOrModelPart(d)
+                if p then
+                    local coord = string.lower(d.Name)
+                    if not namedSquares[coord] then
+                        namedSquares[coord] = p
+                        namedList[#namedList + 1] = p
+                        namedCount = namedCount + 1
                     end
-
-                    -- Gom nhóm các ô vuông phẳng tiềm năng (cho bàn cờ 64 ô không đặt tên a1..h8)
-                    local sx, sy, sz = obj.Size.X, obj.Size.Y, obj.Size.Z
-                    if sx >= 0.4 and sz >= 0.4 and sx <= 25 and math.abs(sx - sz) <= math.max(0.35, sx * 0.18) and sy <= sx * 2.5 then
-                        local fGrp = flatGroups[parent]
-                        if not fGrp then
-                            fGrp = {}
-                            flatGroups[parent] = fGrp
-                        end
-                        fGrp[#fGrp + 1] = obj
-                    end
+                end
+            end
+            if d:IsA("BasePart") then
+                local sx, sy, sz = d.Size.X, d.Size.Y, d.Size.Z
+                if sx >= 0.35 and sz >= 0.35 and sx <= 25 and math.abs(sx - sz) <= math.max(0.4, sx * 0.2) and sy <= sx * 3 then
+                    flatParts[#flatParts + 1] = d
                 end
             end
         end
 
-        -- Ưu tiên 1: Bàn cờ 3D có đủ 64 ô tên a1..h8 gần người chơi nhất
+        if namedCount >= 64 then
+            return {
+                Type = "3D_NAMED",
+                Container = container,
+                Squares = namedSquares,
+                Bounds = build3DBounds(namedList)
+            }
+        end
+
+        if #flatParts >= 64 then
+            local buckets = {}
+            local bestBucket = nil
+            for _, p in ipairs(flatParts) do
+                local key = string.format("%d_%d", math.floor(p.Size.X * 4 + 0.5), math.floor(p.Position.Y + 0.5))
+                local b = buckets[key]
+                if not b then b = {} buckets[key] = b end
+                b[#b + 1] = p
+                if (not bestBucket) or (#b > #bestBucket) then
+                    bestBucket = b
+                end
+            end
+            if bestBucket and #bestBucket == 64 then
+                return {
+                    Type = "3D_GRID",
+                    Container = container,
+                    GridTiles = buildGeometric3DGrid(bestBucket),
+                    Bounds = build3DBounds(bestBucket)
+                }
+            end
+        end
+
+        return nil
+    end
+
+    local function buildSurfaceBoard(part)
+        local sx, sz = part.Size.X, part.Size.Z
+        local tileSize = (sx + sz) * 0.5 / 8
+        local surfaceY = part.Position.Y + part.Size.Y * 0.5
+        local boxH = math.clamp(tileSize * 5, 6, 20)
+        local pos = part.Position
+        return {
+            Type = "3D_SURFACE",
+            Container = (part.Parent and part.Parent ~= Workspace) and part.Parent or part,
+            BoardPart = part,
+            Bounds = {
+                MinX = pos.X - sx * 0.55, MaxX = pos.X + sx * 0.55,
+                MinZ = pos.Z - sz * 0.55, MaxZ = pos.Z + sz * 0.55,
+                Center = pos + Vector3.new(0, boxH * 0.5, 0),
+                SurfaceY = surfaceY,
+                TileSize = tileSize,
+                TileSet = {[part] = true},
+                BoxCFrame = part.CFrame * CFrame.new(0, part.Size.Y * 0.5 + boxH * 0.5 - 0.2, 0),
+                BoxSize = Vector3.new(sx + tileSize * 0.5, boxH, sz + tileSize * 0.5)
+            }
+        }
+    end
+
+    local function detectBest3DBoard()
+        local refPos = getRefPos()
+        local namedByOwner = {}
+        local flatByOwner = {}
+        local surfaceCandidates = {}
+
+        local function registerNamed(owner, coord, part)
+            if not owner or owner == Workspace then return end
+            local grp = namedByOwner[owner]
+            if not grp then
+                grp = {Squares = {}, List = {}, Count = 0}
+                namedByOwner[owner] = grp
+            end
+            if not grp.Squares[coord] then
+                grp.Squares[coord] = part
+                grp.List[#grp.List + 1] = part
+                grp.Count = grp.Count + 1
+            end
+        end
+
+        local function registerFlat(owner, part)
+            if not owner or owner == Workspace then return end
+            local lst = flatByOwner[owner]
+            if not lst then lst = {} flatByOwner[owner] = lst end
+            lst[#lst + 1] = part
+        end
+
+        for _, obj in ipairs(Workspace:GetDescendants()) do
+            if string.match(obj.Name, SQUARE_PATTERN) then
+                local p = getPartOrModelPart(obj)
+                if p then
+                    local coord = string.lower(obj.Name)
+                    local p1 = obj.Parent
+                    registerNamed(p1, coord, p)
+                    if p1 and p1.Parent and p1.Parent ~= Workspace then
+                        registerNamed(p1.Parent, coord, p)
+                    end
+                end
+            end
+
+            if obj:IsA("BasePart") then
+                local sx, sy, sz = obj.Size.X, obj.Size.Y, obj.Size.Z
+                if sx >= 0.35 and sz >= 0.35 and sx <= 25 and math.abs(sx - sz) <= math.max(0.4, sx * 0.2) and sy <= sx * 3 then
+                    local p1 = obj.Parent
+                    registerFlat(p1, obj)
+                    if p1 and p1.Parent and p1.Parent ~= Workspace then
+                        registerFlat(p1.Parent, obj)
+                    end
+                end
+                if sx >= 6 and sz >= 6 and sx <= 120 and math.abs(sx - sz) <= sx * 0.16 and hasBoardKeyword(obj.Name) then
+                    surfaceCandidates[#surfaceCandidates + 1] = obj
+                end
+            end
+        end
+
+        -- Ưu tiên 1: Bàn cờ 3D đủ 64 ô đặt tên a1..h8 gần người chơi nhất
         local bestNamed, bestNamedDist = nil, math.huge
-        for container, grp in pairs(namedGroups) do
+        for owner, grp in pairs(namedByOwner) do
             if grp.Count >= 64 then
                 local bounds = build3DBounds(grp.List)
                 local dist = (bounds.Center - refPos).Magnitude
@@ -228,7 +358,7 @@ Modules.ChessBoardDetector = (function()
                     bestNamedDist = dist
                     bestNamed = {
                         Type = "3D_NAMED",
-                        Container = container,
+                        Container = owner,
                         Squares = grp.Squares,
                         Bounds = bounds
                     }
@@ -237,23 +367,21 @@ Modules.ChessBoardDetector = (function()
         end
         if bestNamed then return bestNamed end
 
-        -- Ưu tiên 2: Bàn cờ 3D gồm cụm 64 ô vuông phẳng (không cần đặt tên a1..h8) gần người chơi nhất
+        -- Ưu tiên 2: Cụm 64 ô vuông 3D không đặt tên gần người chơi nhất
         local bestGrid, bestGridDist = nil, math.huge
-        for container, parts in pairs(flatGroups) do
-            if #parts >= 64 and #parts <= 96 then
-                -- Lọc lấy đúng cụm 64 ô có cùng kích thước phổ biến nhất và cùng cao độ Y
-                local sizeBuckets = {}
+        for owner, parts in pairs(flatByOwner) do
+            if #parts >= 64 and #parts <= 128 then
+                local buckets = {}
                 local bestBucket = nil
                 for _, p in ipairs(parts) do
-                    local key = string.format("%d_%d", math.floor(p.Size.X * 10 + 0.5), math.floor(p.Position.Y * 2 + 0.5))
-                    local b = sizeBuckets[key]
-                    if not b then b = {} sizeBuckets[key] = b end
+                    local key = string.format("%d_%d", math.floor(p.Size.X * 4 + 0.5), math.floor(p.Position.Y + 0.5))
+                    local b = buckets[key]
+                    if not b then b = {} buckets[key] = b end
                     b[#b + 1] = p
                     if (not bestBucket) or (#b > #bestBucket) then
                         bestBucket = b
                     end
                 end
-
                 if bestBucket and #bestBucket == 64 then
                     local bounds = build3DBounds(bestBucket)
                     local dist = (bounds.Center - refPos).Magnitude
@@ -261,7 +389,7 @@ Modules.ChessBoardDetector = (function()
                         bestGridDist = dist
                         bestGrid = {
                             Type = "3D_GRID",
-                            Container = container,
+                            Container = owner,
                             GridTiles = buildGeometric3DGrid(bestBucket),
                             Bounds = bounds
                         }
@@ -271,50 +399,29 @@ Modules.ChessBoardDetector = (function()
         end
         if bestGrid then return bestGrid end
 
-        -- Ưu tiên 3: Bàn cờ 3D dạng 1 khối mặt phẳng duy nhất (Single Surface)
-        local bestSurface, bestSurfaceDist = nil, math.huge
-        for _, obj in ipairs(Workspace:GetDescendants()) do
-            if obj:IsA("BasePart") and hasKeyword(obj.Name) then
-                local sx, sz = obj.Size.X, obj.Size.Z
-                if sx >= 6 and sz >= 6 and math.abs(sx - sz) <= sx * 0.15 then
-                    local dist = (obj.Position - refPos).Magnitude
-                    if dist < bestSurfaceDist then
-                        bestSurfaceDist = dist
-                        local tileSize = sx / 8
-                        local surfaceY = obj.Position.Y + obj.Size.Y * 0.5
-                        local boxHeight = math.clamp(tileSize * 4.5, 6, 18)
-                        bestSurface = {
-                            Type = "3D_SURFACE",
-                            Container = obj.Parent or obj,
-                            BoardPart = obj,
-                            Bounds = {
-                                Center = obj.Position + Vector3.new(0, boxHeight * 0.5, 0),
-                                SurfaceY = surfaceY,
-                                TileSize = tileSize,
-                                TileSet = {[obj] = true},
-                                BoxCFrame = obj.CFrame * CFrame.new(0, obj.Size.Y * 0.5 + boxHeight * 0.5 - 0.1, 0),
-                                BoxSize = Vector3.new(sx + tileSize * 0.3, boxHeight, sz + tileSize * 0.3)
-                            }
-                        }
-                    end
-                end
+        -- Ưu tiên 3: Bàn cờ 3D 1 khối phẳng (Single Surface) gần người chơi nhất
+        local bestSurf, bestSurfDist = nil, math.huge
+        for _, part in ipairs(surfaceCandidates) do
+            local dist = (part.Position - refPos).Magnitude
+            if dist < bestSurfDist then
+                bestSurfDist = dist
+                bestSurf = buildSurfaceBoard(part)
             end
         end
-
-        return bestSurface
+        return bestSurf
     end
 
-    -- Chiến lược 4: Quét bàn cờ 2D trong PlayerGui (Hỗ trợ cả ô tên a1..h8 lẫn 64 ô UIGridLayout không tên)
+    -- Dò bàn cờ 2D đang thực sự hiển thị (chống nhầm GUI ẩn / kho đồ)
     local function detectBest2DBoard()
         for _, gui in ipairs(PlayerGui:GetChildren()) do
             if gui:IsA("ScreenGui") and gui.Enabled and gui.Name ~= "RobloxChessAssistantUI" and gui.Name ~= "RobloxChessArrows2D" then
                 local namedSquares = {}
                 local namedCount = 0
-                local parentChildBuckets = {}
+                local parentBuckets = {}
 
                 for _, obj in ipairs(gui:GetDescendants()) do
-                    if obj:IsA("GuiObject") and obj.Visible then
-                        if string.match(obj.Name, SQUARE_PATTERN) then
+                    if obj:IsA("GuiObject") and obj.Visible and obj.AbsoluteSize.X >= 14 and obj.AbsoluteSize.Y >= 14 then
+                        if string.match(obj.Name, SQUARE_PATTERN) and isGuiActuallyVisible(obj) then
                             local coord = string.lower(obj.Name)
                             if not namedSquares[coord] then
                                 namedSquares[coord] = obj
@@ -322,13 +429,13 @@ Modules.ChessBoardDetector = (function()
                             end
                         end
 
-                        local parent = obj.Parent
-                        if parent and parent:IsA("GuiObject") and obj.AbsoluteSize.X >= 12 and obj.AbsoluteSize.Y >= 12 then
-                            local ratio = obj.AbsoluteSize.X / math.max(obj.AbsoluteSize.Y, 1)
-                            if ratio >= 0.75 and ratio <= 1.33 then
-                                local bucket = parentChildBuckets[parent]
-                                if not bucket then bucket = {} parentChildBuckets[parent] = bucket end
-                                bucket[#bucket + 1] = obj
+                        local ratio = obj.AbsoluteSize.X / math.max(obj.AbsoluteSize.Y, 1)
+                        if ratio >= 0.8 and ratio <= 1.25 and isGuiActuallyVisible(obj) then
+                            local p1 = obj.Parent
+                            if p1 and p1:IsA("GuiObject") then
+                                local b = parentBuckets[p1]
+                                if not b then b = {} parentBuckets[p1] = b end
+                                b[#b + 1] = obj
                             end
                         end
                     end
@@ -343,26 +450,21 @@ Modules.ChessBoardDetector = (function()
                     }
                 end
 
-                for container, tiles in pairs(parentChildBuckets) do
+                for container, tiles in pairs(parentBuckets) do
                     if #tiles == 64 then
-                        -- Sắp xếp 64 ô GUI theo trục Y (trên -> dưới), sau đó trục X (trái -> phải)
                         table.sort(tiles, function(a, b)
                             local dy = a.AbsolutePosition.Y - b.AbsolutePosition.Y
-                            if math.abs(dy) > (a.AbsoluteSize.Y * 0.35) then
-                                return dy < 0
-                            end
+                            if math.abs(dy) > (a.AbsoluteSize.Y * 0.35) then return dy < 0 end
                             return a.AbsolutePosition.X < b.AbsolutePosition.X
                         end)
-
                         local gridTiles = {}
                         for rowTop = 1, 8 do
-                            local r = 9 - rowTop -- Hàng trên cùng là Rank 8, dưới cùng là Rank 1
+                            local r = 9 - rowTop
                             gridTiles[r] = {}
                             for f = 1, 8 do
                                 gridTiles[r][f] = tiles[(rowTop - 1) * 8 + f]
                             end
                         end
-
                         return {
                             Type = "2D_GRID",
                             Container = container,
@@ -376,14 +478,29 @@ Modules.ChessBoardDetector = (function()
         return nil
     end
 
-    function Detector.Detect()
-        -- Ưu tiên 2D nếu đang mở bàn cờ 2D rõ ràng, hoặc 3D gần nhất
-        local b2d = detectBest2DBoard()
-        if b2d then return b2d end
-        return detectBest3DBoard()
+    -- Chọn thủ công từ part người dùng chạm/click vào (nút Pick Board)
+    function Detector.DetectFromClickedPart(part)
+        if not part or not part:IsA("BasePart") then return nil end
+        local cur = part.Parent
+        for _ = 1, 3 do
+            if cur and cur ~= Workspace then
+                local b = tryBuildBoardFromContainer(cur)
+                if b then return b end
+                cur = cur.Parent
+            end
+        end
+        if part.Size.X >= 4 and part.Size.Z >= 4 then
+            return buildSurfaceBoard(part)
+        end
+        return nil
     end
 
-    -- Lấy tọa độ tâm 3D của một ô đại số ("e2") trên mặt bàn cờ
+    function Detector.Detect()
+        local b3d = detectBest3DBoard()
+        if b3d then return b3d end
+        return detectBest2DBoard()
+    end
+
     function Detector.GetSquareWorldPosition(boardInfo, algCoord, rot)
         if not boardInfo or not algCoord then return nil end
         local f = string.byte(string.sub(algCoord, 1, 1)) - string.byte("a") + 1
@@ -404,16 +521,14 @@ Modules.ChessBoardDetector = (function()
         elseif boardInfo.Type == "3D_SURFACE" and boardInfo.BoardPart then
             local bp = boardInfo.BoardPart
             local pr, pf = Detector.LogicalToPhysical(r, f, rot or 0)
-            local stepX = bp.Size.X / 8
-            local stepZ = bp.Size.Z / 8
-            local localX = -bp.Size.X * 0.5 + stepX * (pf - 0.5)
-            local localZ = bp.Size.Z * 0.5 - stepZ * (pr - 0.5)
-            return (bp.CFrame * CFrame.new(localX, bp.Size.Y * 0.5 + 0.05, localZ)).Position
+            local stepX, stepZ = bp.Size.X / 8, bp.Size.Z / 8
+            local lx = -bp.Size.X * 0.5 + stepX * (pf - 0.5)
+            local lz = bp.Size.Z * 0.5 - stepZ * (pr - 0.5)
+            return (bp.CFrame * CFrame.new(lx, bp.Size.Y * 0.5 + 0.05, lz)).Position
         end
         return nil
     end
 
-    -- Lấy tọa độ tâm 2D (pixel màn hình đã bù GuiInset) cho bàn cờ 2D
     function Detector.GetSquareScreenPosition(boardInfo, algCoord, rot)
         if not boardInfo or not algCoord then return nil, 32 end
         local f = string.byte(string.sub(algCoord, 1, 1)) - string.byte("a") + 1
@@ -429,12 +544,12 @@ Modules.ChessBoardDetector = (function()
         end
 
         if sqGui and sqGui:IsA("GuiObject") then
-            local topLeftInset = Vector2.new(0, 0)
-            if boardInfo.ScreenGui and not boardInfo.ScreenGui.IgnoreGuiInset then
-                local ok, inset = pcall(function() return GuiService:GetGuiInset() end)
-                if ok and inset then topLeftInset = inset end
+            local inset = Vector2.new(0, 0)
+            if boardInfo.ScreenGui and not boardInfo.ScreenGui.IgnoreGuiInset and GuiService then
+                local ok, gInset = pcall(function() return GuiService:GetGuiInset() end)
+                if ok and gInset then inset = gInset end
             end
-            local center = sqGui.AbsolutePosition + topLeftInset + (sqGui.AbsoluteSize * 0.5)
+            local center = sqGui.AbsolutePosition + inset + (sqGui.AbsoluteSize * 0.5)
             return center, math.min(sqGui.AbsoluteSize.X, sqGui.AbsoluteSize.Y)
         end
         return nil, 32
@@ -444,11 +559,11 @@ Modules.ChessBoardDetector = (function()
 end)()
 
 -- ============================================================================
--- MODULE 2: PIECE RECOGNITION (ĐA TÍN HIỆU + SMART STARTING-POSITION BINDING)
+-- MODULE 2: PIECE RECOGNITION (KHÔNG PHỤ THUỘC CanQuery + ADAPTIVE COLOR SPLIT)
 -- ============================================================================
 Modules.PieceRecognition = (function()
     local Recognition = {
-        BoundInstances = setmetatable({}, {__mode = "k"}) -- Ghi nhớ Instance -> Mã quân cờ (vd: "P", "k")
+        BoundInstances = setmetatable({}, {__mode = "k"})
     }
 
     local PIECE_ALIASES = {
@@ -471,181 +586,257 @@ Modules.PieceRecognition = (function()
         Recognition.BoundInstances = setmetatable({}, {__mode = "k"})
     end
 
-    local function isPlayerCharacterPart(part)
+    local function isPlayerPart(inst)
         for _, p in ipairs(Players:GetPlayers()) do
-            if p.Character and part:IsDescendantOf(p.Character) then
-                return true
-            end
+            if p.Character and inst:IsDescendantOf(p.Character) then return true end
         end
         return false
     end
 
-    -- Phân tích màu Trắng/Đen của quân cờ
-    local function detectPieceColor(instance)
-        local rawName = instance.Name
-        local lower = string.lower(rawName)
-        if string.find(lower, "white") or string.find(lower, "trang") or string.match(rawName, "^W[_%u]") or string.match(rawName, "^w[_%u]") then
-            return "w"
-        end
-        if string.find(lower, "black") or string.find(lower, "den") or string.match(rawName, "^B[_%u]") or string.match(rawName, "^b[_%u]") then
-            return "b"
-        end
-
-        -- Kiểm tra Attribute & ValueBase con
-        local attrColor = instance:GetAttribute("Color") or instance:GetAttribute("Team") or instance:GetAttribute("Side")
-        if type(attrColor) == "string" then
-            local lc = string.lower(attrColor)
-            if string.find(lc, "white") or lc == "w" then return "w" end
-            if string.find(lc, "black") or lc == "b" then return "b" end
-        elseif type(attrColor) == "number" then
-            return (attrColor == 1) and "w" or "b"
-        end
-
-        for _, valName in ipairs({"Color", "Team", "Side", "PieceColor"}) do
-            local vObj = instance:FindFirstChild(valName)
-            if vObj and vObj:IsA("StringValue") then
-                local lv = string.lower(vObj.Value)
-                if string.find(lv, "white") or lv == "w" then return "w" end
-                if string.find(lv, "black") or lv == "b" then return "b" end
-            end
-        end
-
-        -- Kiểm tra độ sáng màu sắc vật lý / UI
-        local targetColor = nil
+    local function getColorLuminance(instance)
+        local c = nil
         if instance:IsA("BasePart") then
-            targetColor = instance.Color
+            c = instance.Color
         elseif instance:IsA("Model") then
-            local part = instance.PrimaryPart or instance:FindFirstChildWhichIsA("BasePart", true)
-            if part then targetColor = part.Color end
+            local p = instance.PrimaryPart or instance:FindFirstChildWhichIsA("BasePart", true)
+            if p then c = p.Color end
         elseif instance:IsA("ImageLabel") or instance:IsA("ImageButton") then
-            targetColor = instance.ImageColor3
+            c = instance.ImageColor3
         elseif instance:IsA("TextLabel") or instance:IsA("TextButton") then
-            targetColor = instance.TextColor3
+            c = instance.TextColor3
         end
-
-        if targetColor then
-            local lum = (0.299 * targetColor.R) + (0.587 * targetColor.G) + (0.114 * targetColor.B)
-            return (lum >= 0.48) and "w" or "b"
+        if c then
+            return (0.299 * c.R) + (0.587 * c.G) + (0.114 * c.B)
         end
         return nil
     end
 
-    -- Phân loại rõ ràng một đối tượng thành mã FEN (P,N,B,R,Q,K / p,n,b,r,q,k)
-    function Recognition.ClassifyExplicit(instance)
-        if not instance then return nil end
+    local function detectExplicitColor(instance)
+        -- Kiểm tra tên của chính nó và tối đa 2 cấp thư mục cha (vd: WhitePieces -> Pawn)
+        local cur = instance
+        for depth = 0, 2 do
+            if not cur or cur == Workspace or cur == PlayerGui then break end
+            local rn = cur.Name
+            local ln = string.lower(rn)
+            if string.find(ln, "white", 1, true) or string.find(ln, "trang", 1, true) or string.match(rn, "^[wW][_%u]") then
+                return "w"
+            end
+            if string.find(ln, "black", 1, true) or string.find(ln, "den", 1, true) or string.match(rn, "^[bB][_%u]") then
+                return "b"
+            end
+            if depth == 0 then
+                local isWAttr = cur:GetAttribute("IsWhite")
+                if type(isWAttr) == "boolean" then return isWAttr and "w" or "b" end
+                local attrC = cur:GetAttribute("Color") or cur:GetAttribute("Team") or cur:GetAttribute("Side")
+                if type(attrC) == "string" then
+                    local lc = string.lower(attrC)
+                    if string.find(lc, "white", 1, true) or lc == "w" then return "w" end
+                    if string.find(lc, "black", 1, true) or lc == "b" then return "b" end
+                end
+                for _, vName in ipairs({"Color", "Team", "Side", "PieceColor"}) do
+                    local v = cur:FindFirstChild(vName)
+                    if v and v:IsA("StringValue") then
+                        local lv = string.lower(v.Value)
+                        if string.find(lv, "white", 1, true) or lv == "w" then return "w" end
+                        if string.find(lv, "black", 1, true) or lv == "b" then return "b" end
+                    end
+                end
+            end
+            cur = cur.Parent
+        end
+        return nil
+    end
 
-        -- 0. Nếu đã được nhận diện & gắn bộ nhớ đệm trước đó
+    -- Phân loại loại quân cờ (trả về chữ thường "p","n","b","r","q","k" và màu rõ ràng nếu có)
+    local function detectPieceType(instance)
+        if not instance then return nil, nil end
         if Recognition.BoundInstances[instance] then
-            return Recognition.BoundInstances[instance]
+            local bound = Recognition.BoundInstances[instance]
+            return string.lower(bound), (bound == string.upper(bound)) and "w" or "b"
         end
 
-        local rawName = instance.Name
-        local lowerName = string.lower(rawName)
-        if string.match(rawName, "^[a-hA-H][1-8]$") then return nil end
+        local rn = instance.Name
+        local ln = string.lower(rn)
+        if string.match(rn, "^[a-hA-H][1-8]$") then return nil, nil end
 
-        -- 1. Kiểm tra ký tự Unicode cờ vua (2D TextLabel / 3D BillboardGui / SurfaceGui)
+        -- 1. Unicode trên TextLabel
         if instance:IsA("TextLabel") or instance:IsA("TextButton") then
             for sym, code in pairs(UNICODE_PIECES) do
                 if string.find(instance.Text, sym, 1, true) then
-                    return code
+                    return string.lower(code), (code == string.upper(code)) and "w" or "b"
                 end
             end
         else
-            local textLbl = instance:FindFirstChildWhichIsA("TextLabel", true)
-            if textLbl then
+            local tl = instance:FindFirstChildWhichIsA("TextLabel", true)
+            if tl then
                 for sym, code in pairs(UNICODE_PIECES) do
-                    if string.find(textLbl.Text, sym, 1, true) then
-                        return code
+                    if string.find(tl.Text, sym, 1, true) then
+                        return string.lower(code), (code == string.upper(code)) and "w" or "b"
                     end
                 end
             end
         end
 
-        local pieceChar = nil
-        local forcedColor = nil
-
-        -- 2. Ký hiệu FEN 1-2 ký tự (vd: "wP", "bK", "P", "n")
-        local wMatch = string.match(rawName, "^[wW]_?([PNBRQKpnbrqk])$")
-        local bMatch = string.match(rawName, "^[bB]_?([PNBRQKpnbrqk])$")
-        if wMatch then
-            pieceChar = string.lower(wMatch)
-            forcedColor = "w"
-        elseif bMatch then
-            pieceChar = string.lower(bMatch)
-            forcedColor = "b"
-        elseif string.match(rawName, "^[PNBRQKpnbrqk]$") then
-            pieceChar = string.lower(rawName)
-            forcedColor = (rawName == string.upper(rawName)) and "w" or "b"
+        -- 2. Ký hiệu FEN / đánh số (wP, bK, WP1, BN2, P_1, q...)
+        local wCode = string.match(rn, "^[wW]_?([PNBRQKpnbrqk])[%d_]*$")
+        if wCode then return string.lower(wCode), "w" end
+        local bCode = string.match(rn, "^[bB]_?([PNBRQKpnbrqk])[%d_]*$")
+        if bCode then return string.lower(bCode), "b" end
+        local singleFen = string.match(rn, "^([PNBRQKpnbrqk])$")
+        if singleFen then
+            return string.lower(singleFen), (singleFen == string.upper(singleFen)) and "w" or "b"
         end
 
-        -- 3. Từ khóa trong tên đối tượng
-        if not pieceChar then
+        -- 3. Tên tiếng Anh / Việt
+        for kw, code in pairs(PIECE_ALIASES) do
+            if string.find(ln, kw, 1, true) then
+                return code, detectExplicitColor(instance)
+            end
+        end
+
+        -- 4. Attribute / StringValue
+        local attrT = instance:GetAttribute("PieceType") or instance:GetAttribute("Type") or instance:GetAttribute("Piece")
+        if type(attrT) == "string" then
+            local lt = string.lower(attrT)
             for kw, code in pairs(PIECE_ALIASES) do
-                if string.find(lowerName, kw, 1, true) then
-                    pieceChar = code
-                    break
+                if string.find(lt, kw, 1, true) then
+                    return code, detectExplicitColor(instance)
                 end
             end
         end
-
-        -- 4. Từ Attribute hoặc StringValue bên trong
-        if not pieceChar then
-            local attrType = instance:GetAttribute("PieceType") or instance:GetAttribute("Type") or instance:GetAttribute("Piece")
-            if type(attrType) == "string" then
-                local lt = string.lower(attrType)
+        for _, vName in ipairs({"PieceType", "Type", "Piece"}) do
+            local v = instance:FindFirstChild(vName)
+            if v and v:IsA("StringValue") then
+                local lv = string.lower(v.Value)
                 for kw, code in pairs(PIECE_ALIASES) do
-                    if string.find(lt, kw, 1, true) then pieceChar = code break end
-                end
-            end
-        end
-
-        if not pieceChar then
-            for _, vName in ipairs({"PieceType", "Type", "Piece", "Name"}) do
-                local vObj = instance:FindFirstChild(vName)
-                if vObj and vObj:IsA("StringValue") then
-                    local lv = string.lower(vObj.Value)
-                    for kw, code in pairs(PIECE_ALIASES) do
-                        if string.find(lv, kw, 1, true) then pieceChar = code break end
+                    if string.find(lv, kw, 1, true) then
+                        return code, detectExplicitColor(instance)
                     end
                 end
             end
         end
 
-        -- 5. Từ MeshId hoặc Image URL
-        if not pieceChar then
-            local meshPart = instance:IsA("MeshPart") and instance or instance:FindFirstChildWhichIsA("MeshPart", true)
-            if meshPart then
-                local ms = string.lower(tostring(meshPart.MeshId))
-                for kw, code in pairs(PIECE_ALIASES) do
-                    if string.find(ms, kw, 1, true) then pieceChar = code break end
+        -- 5. MeshId / SpecialMesh
+        local mp = instance:IsA("MeshPart") and instance or instance:FindFirstChildWhichIsA("MeshPart", true)
+        if mp then
+            local ms = string.lower(tostring(mp.MeshId))
+            for kw, code in pairs(PIECE_ALIASES) do
+                if string.find(ms, kw, 1, true) then
+                    return code, detectExplicitColor(instance)
                 end
             end
         end
 
-        if not pieceChar then return nil end
-
-        local color = forcedColor or detectPieceColor(instance)
-        if not color then return nil end
-
-        local finalCode = (color == "w") and string.upper(pieceChar) or string.lower(pieceChar)
-        return finalCode
+        return nil, detectExplicitColor(instance)
     end
 
-    -- Tự động gán định danh cho 32 quân cờ không đặt tên chuẩn khi đang ở thế cờ khai cuộc
+    -- Thu thập TẤT CẢ BasePart nằm trong vùng bàn cờ 3D (chạy tốt ngay cả khi CanQuery = false!)
+    local function collectPartsAbove3DBoard(boardInfo)
+        local bounds = boardInfo.Bounds
+        local candidates = {}
+        local seenPart = {}
+
+        local function checkAndAddPart(part)
+            if not part or seenPart[part] or bounds.TileSet[part] then return end
+            if part.Transparency >= 0.96 then return end
+            if part.Parent and part.Parent.Name == "ChessAssistantArrows" then return end
+            local pos = part.Position
+            if pos.X >= bounds.MinX - bounds.TileSize * 0.4 and pos.X <= bounds.MaxX + bounds.TileSize * 0.4
+                and pos.Z >= bounds.MinZ - bounds.TileSize * 0.4 and pos.Z <= bounds.MaxZ + bounds.TileSize * 0.4
+                and pos.Y >= bounds.SurfaceY - 0.8 and pos.Y <= bounds.SurfaceY + bounds.BoxSize.Y then
+                if math.max(part.Size.X, part.Size.Z) <= bounds.TileSize * 1.55 and not isPlayerPart(part) then
+                    seenPart[part] = true
+                    candidates[#candidates + 1] = part
+                end
+            end
+        end
+
+        -- Nguồn 1: Quét trực tiếp các nhánh liên quan (vượt qua giới hạn CanQuery = false!)
+        local searchRoots = {}
+        local rootSeen = {}
+        local function addRoot(r)
+            if r and r ~= Workspace and not rootSeen[r] then
+                rootSeen[r] = true
+                searchRoots[#searchRoots + 1] = r
+            end
+        end
+
+        addRoot(boardInfo.Container)
+        if boardInfo.Container.Parent and boardInfo.Container.Parent ~= Workspace then
+            addRoot(boardInfo.Container.Parent)
+            if boardInfo.Container.Parent.Parent and boardInfo.Container.Parent.Parent ~= Workspace then
+                local gp = boardInfo.Container.Parent.Parent
+                if #gp:GetDescendants() <= 1500 then addRoot(gp) end
+            end
+        end
+
+        -- Quét thêm các Folder/Model cấp 1 trong Workspace có chữ piece/chess/white/black
+        for _, top in ipairs(Workspace:GetChildren()) do
+            if top:IsA("Folder") or top:IsA("Model") then
+                local ln = string.lower(top.Name)
+                if string.find(ln, "piece", 1, true) or string.find(ln, "chess", 1, true)
+                    or string.find(ln, "white", 1, true) or string.find(ln, "black", 1, true) then
+                    addRoot(top)
+                end
+            elseif top:IsA("BasePart") then
+                checkAndAddPart(top)
+            end
+        end
+
+        for _, root in ipairs(searchRoots) do
+            for _, d in ipairs(root:GetDescendants()) do
+                if d:IsA("BasePart") then checkAndAddPart(d) end
+            end
+        end
+
+        -- Nguồn 2: Bổ sung bằng GetPartBoundsInBox cho các quân đặt rời ngoài Workspace
+        pcall(function()
+            local op = OverlapParams.new()
+            op.FilterType = Enum.RaycastFilterType.Exclude
+            local ex = {}
+            if LocalPlayer.Character then ex[1] = LocalPlayer.Character end
+            op.FilterDescendantsInstances = ex
+            local boxParts = Workspace:GetPartBoundsInBox(bounds.BoxCFrame, bounds.BoxSize, op)
+            for _, p in ipairs(boxParts) do checkAndAddPart(p) end
+        end)
+
+        return candidates
+    end
+
+    -- Áp dụng ngưỡng sáng thích ứng nếu game không ghi màu trong tên/thuộc tính
+    local function resolveMissingColors(items)
+        local minLum, maxLum = math.huge, -math.huge
+        local hasLum = false
+        for _, it in ipairs(items) do
+            if it.Lum then
+                hasLum = true
+                if it.Lum < minLum then minLum = it.Lum end
+                if it.Lum > maxLum then maxLum = it.Lum end
+            end
+        end
+        local threshold = (hasLum and (maxLum - minLum) > 0.08) and ((minLum + maxLum) * 0.5) or 0.46
+        for _, it in ipairs(items) do
+            if not it.Color then
+                it.Color = (it.Lum and it.Lum >= threshold) and "w" or "b"
+            end
+            if it.PieceType then
+                it.Code = (it.Color == "w") and string.upper(it.PieceType) or string.lower(it.PieceType)
+            end
+        end
+    end
+
     local function tryBindStartingLayout(rawSlots)
-        -- Kiểm tra xem các hàng 1, 2, 7, 8 có đủ quân và hàng 3..6 trống không
-        local count12, count78, countMid = 0, 0, 0
+        local c12, c78, cMid = 0, 0, 0
         for r = 1, 8 do
             for f = 1, 8 do
                 if rawSlots[r][f] then
-                    if r <= 2 then count12 = count12 + 1
-                    elseif r >= 7 then count78 = count78 + 1
-                    else countMid = countMid + 1 end
+                    if r <= 2 then c12 = c12 + 1
+                    elseif r >= 7 then c78 = c78 + 1
+                    else cMid = cMid + 1 end
                 end
             end
         end
-
-        if count12 >= 14 and count78 >= 14 and countMid == 0 then
+        if c12 >= 14 and c78 >= 14 and cMid == 0 then
             for f = 1, 8 do
                 if rawSlots[1][f] and not rawSlots[1][f].Code then
                     local c = string.upper(START_BACK_RANK[f])
@@ -669,156 +860,108 @@ Modules.PieceRecognition = (function()
         end
     end
 
-    -- Tự động xoay bàn cờ không tên sao cho quân Trắng nằm ở Hàng 1-2
-    local function autoDetectOrientation(rawPhysicalGrid, config)
+    local function autoDetectOrientation(rawPhysical, config)
         local r12, r78, f12, f78 = 0, 0, 0, 0
-        local whiteR12, whiteR78, whiteF12, whiteF78 = 0, 0, 0, 0
-
+        local wR12, wR78, wF12, wF78 = 0, 0, 0, 0
         for pr = 1, 8 do
             for pf = 1, 8 do
-                local item = rawPhysicalGrid[pr][pf]
-                if item then
-                    local isW = (item.Color == "w")
-                    if pr <= 2 then r12 = r12 + 1 if isW then whiteR12 = whiteR12 + 1 end end
-                    if pr >= 7 then r78 = r78 + 1 if isW then whiteR78 = whiteR78 + 1 end end
-                    if pf <= 2 then f12 = f12 + 1 if isW then whiteF12 = whiteF12 + 1 end end
-                    if pf >= 7 then f78 = f78 + 1 if isW then whiteF78 = whiteF78 + 1 end end
+                local it = rawPhysical[pr][pf]
+                if it then
+                    local isW = (it.Color == "w")
+                    if pr <= 2 then r12 = r12 + 1 if isW then wR12 = wR12 + 1 end end
+                    if pr >= 7 then r78 = r78 + 1 if isW then wR78 = wR78 + 1 end end
+                    if pf <= 2 then f12 = f12 + 1 if isW then wF12 = wF12 + 1 end end
+                    if pf >= 7 then f78 = f78 + 1 if isW then wF78 = wF78 + 1 end end
                 end
             end
         end
-
-        -- Nếu bàn đang ở dạng khai cuộc (2 cạnh đối diện đông quân), tự căn góc chuẩn
         if (f12 + f78) > (r12 + r78) + 6 then
-            config.BoardRotation = (whiteF12 >= whiteF78) and 1 or 3
-        elseif (r12 + r78) >= 16 and whiteR78 > whiteR12 + 4 then
+            config.BoardRotation = (wF12 >= wF78) and 1 or 3
+        elseif (r12 + r78) >= 12 and wR78 > wR12 + 3 then
             config.BoardRotation = 2
         end
     end
 
-    -- Quét toàn bộ quân cờ trên mọi loại bàn cờ 3D & 2D
     function Recognition.ScanBoard(boardInfo, config, shouldAutoOrient)
-        local grid = {}
-        local rawSlots = {}
+        local grid, rawSlots = {}, {}
         for r = 1, 8 do
-            grid[r] = {}
+            grid[r] = {"", "", "", "", "", "", "", ""}
             rawSlots[r] = {}
-            for f = 1, 8 do grid[r][f] = "" end
         end
-
         if not boardInfo or not boardInfo.Container then return grid, 0 end
+
         local rot = config.BoardRotation or 0
+        local rawPhysical = {}
+        for r = 1, 8 do rawPhysical[r] = {} end
+        local allItems = {}
 
         if boardInfo.Type == "3D_NAMED" or boardInfo.Type == "3D_GRID" or boardInfo.Type == "3D_SURFACE" then
             local bounds = boardInfo.Bounds
-            local foundParts = {}
-
-            -- Dùng GetPartBoundsInBox để bắt MỌI quân cờ trên mặt bàn (bất kể thư mục nào!)
-            local okBox, boxResult = pcall(function()
-                local op = OverlapParams.new()
-                op.FilterType = Enum.RaycastFilterType.Exclude
-                local exclude = {}
-                if LocalPlayer.Character then table.insert(exclude, LocalPlayer.Character) end
-                op.FilterDescendantsInstances = exclude
-                return Workspace:GetPartBoundsInBox(bounds.BoxCFrame, bounds.BoxSize, op)
-            end)
-
-            if okBox and boxResult then
-                foundParts = boxResult
-            else
-                -- Dự phòng nếu Executor không hỗ trợ GetPartBoundsInBox
-                local searchRoot = (boardInfo.Container.Parent and boardInfo.Container.Parent ~= Workspace)
-                    and boardInfo.Container.Parent or boardInfo.Container
-                for _, d in ipairs(searchRoot:GetDescendants()) do
-                    if d:IsA("BasePart") then foundParts[#foundParts + 1] = d end
-                end
-            end
-
-            -- Gom cụm các BasePart thành từng đối tượng quân cờ riêng biệt
-            local pieceEntities = {}
+            local candidateParts = collectPartsAbove3DBoard(boardInfo)
             local seenEntity = {}
 
-            for _, part in ipairs(foundParts) do
-                if not bounds.TileSet[part] and not isPlayerCharacterPart(part) and part.Transparency < 0.95 then
-                    -- Bỏ qua mũi tên của chính trợ lý
-                    if not (part.Parent and part.Parent.Name == "ChessAssistantArrows") then
-                        -- Kiểm tra đối tượng nằm phía trên mặt bàn cờ và không quá to (không phải tường/bàn lớn)
-                        local maxDim = math.max(part.Size.X, part.Size.Z)
-                        if maxDim <= bounds.TileSize * 1.45 and part.Position.Y >= bounds.SurfaceY - 0.6 then
-                            local entity = part
-                            local ancModel = part:FindFirstAncestorOfClass("Model")
-                            if ancModel and ancModel ~= Workspace and ancModel ~= boardInfo.Container and ancModel ~= boardInfo.Container.Parent then
-                                -- Đảm bảo Model không chứa toàn bộ bàn cờ
-                                local mSize = ancModel:GetExtentsSize()
-                                if mSize.X <= bounds.TileSize * 1.6 and mSize.Z <= bounds.TileSize * 1.6 then
-                                    entity = ancModel
-                                end
-                            end
-
-                            if not seenEntity[entity] then
-                                seenEntity[entity] = true
-                                local pos = entity:IsA("Model") and entity:GetPivot().Position or entity.Position
-                                local code = Recognition.ClassifyExplicit(entity)
-                                local col = code and ((code == string.upper(code)) and "w" or "b") or detectPieceColor(entity)
-                                table.insert(pieceEntities, {
-                                    Instance = entity,
-                                    Pos = pos,
-                                    Code = code,
-                                    Color = col
-                                })
-                            end
-                        end
+            for _, part in ipairs(candidateParts) do
+                local entity = part
+                local ancModel = part:FindFirstAncestorOfClass("Model")
+                if ancModel and ancModel ~= Workspace and ancModel ~= boardInfo.Container and ancModel ~= boardInfo.Container.Parent then
+                    local okExt, mSize = pcall(function() return ancModel:GetExtentsSize() end)
+                    if okExt and mSize and mSize.X <= bounds.TileSize * 1.8 and mSize.Z <= bounds.TileSize * 1.8 then
+                        entity = ancModel
                     end
+                end
+
+                if not seenEntity[entity] then
+                    seenEntity[entity] = true
+                    local pos = entity:IsA("Model") and entity:GetPivot().Position or entity.Position
+                    local pType, pCol = detectPieceType(entity)
+                    local lum = getColorLuminance(entity)
+                    allItems[#allItems + 1] = {
+                        Instance = entity,
+                        Pos = pos,
+                        PieceType = pType,
+                        Color = pCol,
+                        Lum = lum,
+                        Code = nil
+                    }
                 end
             end
 
-            -- Ánh xạ từng quân cờ vào ô vật lý (pr, pf)
-            local rawPhysical = {}
-            for r = 1, 8 do rawPhysical[r] = {} end
+            resolveMissingColors(allItems)
 
-            for _, item in ipairs(pieceEntities) do
+            for _, item in ipairs(allItems) do
                 local pr, pf = nil, nil
-
                 if boardInfo.Type == "3D_NAMED" and boardInfo.Squares then
-                    local bestCoord, minDist = nil, bounds.TileSize * 0.65
-                    for coord, sqPart in pairs(boardInfo.Squares) do
-                        local dx = item.Pos.X - sqPart.Position.X
-                        local dz = item.Pos.Z - sqPart.Position.Z
+                    local bestCoord, minD = nil, bounds.TileSize * 0.72
+                    for coord, sq in pairs(boardInfo.Squares) do
+                        local dx, dz = item.Pos.X - sq.Position.X, item.Pos.Z - sq.Position.Z
                         local d = math.sqrt(dx * dx + dz * dz)
-                        if d < minDist then
-                            minDist = d
-                            bestCoord = coord
-                        end
+                        if d < minD then minD = d bestCoord = coord end
                     end
                     if bestCoord then
                         pf = string.byte(string.sub(bestCoord, 1, 1)) - string.byte("a") + 1
                         pr = tonumber(string.sub(bestCoord, 2, 2))
                     end
                 elseif boardInfo.Type == "3D_GRID" and boardInfo.GridTiles then
-                    local minDist = bounds.TileSize * 0.65
+                    local minD = bounds.TileSize * 0.72
                     for r = 1, 8 do
                         for f = 1, 8 do
-                            local sqPart = boardInfo.GridTiles[r][f]
-                            local dx = item.Pos.X - sqPart.Position.X
-                            local dz = item.Pos.Z - sqPart.Position.Z
+                            local sq = boardInfo.GridTiles[r][f]
+                            local dx, dz = item.Pos.X - sq.Position.X, item.Pos.Z - sq.Position.Z
                             local d = math.sqrt(dx * dx + dz * dz)
-                            if d < minDist then
-                                minDist = d
-                                pr, pf = r, f
-                            end
+                            if d < minD then minD = d pr, pf = r, f end
                         end
                     end
                 elseif boardInfo.Type == "3D_SURFACE" and boardInfo.BoardPart then
                     local bp = boardInfo.BoardPart
                     local rel = bp.CFrame:PointToObjectSpace(item.Pos)
-                    local halfX, halfZ = bp.Size.X * 0.5, bp.Size.Z * 0.5
-                    if math.abs(rel.X) <= halfX and math.abs(rel.Z) <= halfZ then
-                        pf = math.clamp(math.floor((rel.X + halfX) / (bp.Size.X / 8)) + 1, 1, 8)
-                        pr = math.clamp(math.floor((halfZ - rel.Z) / (bp.Size.Z / 8)) + 1, 1, 8)
+                    local hX, hZ = bp.Size.X * 0.5, bp.Size.Z * 0.5
+                    if math.abs(rel.X) <= hX + 0.5 and math.abs(rel.Z) <= hZ + 0.5 then
+                        pf = math.clamp(math.floor((rel.X + hX) / (bp.Size.X / 8)) + 1, 1, 8)
+                        pr = math.clamp(math.floor((hZ - rel.Z) / (bp.Size.Z / 8)) + 1, 1, 8)
                     end
                 end
 
                 if pr and pf then
-                    -- Ưu tiên quân cờ đã phân loại rõ ràng nếu có 2 part trùng ô
                     if (not rawPhysical[pr][pf]) or (item.Code and not rawPhysical[pr][pf].Code) then
                         rawPhysical[pr][pf] = item
                     end
@@ -832,61 +975,59 @@ Modules.PieceRecognition = (function()
 
             for pr = 1, 8 do
                 for pf = 1, 8 do
-                    local item = rawPhysical[pr][pf]
-                    if item then
+                    local it = rawPhysical[pr][pf]
+                    if it then
                         local r, f = pr, pf
                         if boardInfo.Type ~= "3D_NAMED" then
                             r, f = Modules.ChessBoardDetector.PhysicalToLogical(pr, pf, rot)
                         end
-                        rawSlots[r][f] = item
+                        rawSlots[r][f] = it
                     end
                 end
             end
 
         elseif boardInfo.Type == "2D_NAMED" or boardInfo.Type == "2D_GRID" then
-            local rawPhysical = {}
-            for r = 1, 8 do rawPhysical[r] = {} end
-
-            local function inspectTileGui(sqGui, pr, pf)
-                for _, child in ipairs(sqGui:GetDescendants()) do
-                    if child:IsA("GuiObject") and child.Visible then
-                        local code = Recognition.ClassifyExplicit(child)
-                        if code then
-                            rawPhysical[pr][pf] = {
-                                Instance = child,
-                                Code = code,
-                                Color = (code == string.upper(code)) and "w" or "b"
-                            }
-                            return
-                        end
+            local function scanTileGui(sqGui, pr, pf)
+                local targetObj, pType, pCol = nil, nil, nil
+                for _, ch in ipairs(sqGui:GetDescendants()) do
+                    if ch:IsA("GuiObject") and ch.Visible then
+                        local t, c = detectPieceType(ch)
+                        if t then targetObj, pType, pCol = ch, t, c break end
                     end
                 end
-                -- Kiểm tra chính sqGui nếu text Unicode nằm trực tiếp trên nút ô cờ
-                local selfCode = Recognition.ClassifyExplicit(sqGui)
-                if selfCode then
-                    rawPhysical[pr][pf] = {
-                        Instance = sqGui,
-                        Code = selfCode,
-                        Color = (selfCode == string.upper(selfCode)) and "w" or "b"
+                if not pType then
+                    local t, c = detectPieceType(sqGui)
+                    if t then targetObj, pType, pCol = sqGui, t, c end
+                end
+                if targetObj then
+                    local it = {
+                        Instance = targetObj,
+                        PieceType = pType,
+                        Color = pCol,
+                        Lum = getColorLuminance(targetObj),
+                        Code = nil
                     }
+                    allItems[#allItems + 1] = it
+                    rawPhysical[pr][pf] = it
                 end
             end
 
             if boardInfo.Type == "2D_NAMED" and boardInfo.Squares then
-                for coord, sqGui in pairs(boardInfo.Squares) do
+                for coord, sq in pairs(boardInfo.Squares) do
                     local pf = string.byte(string.sub(coord, 1, 1)) - string.byte("a") + 1
                     local pr = tonumber(string.sub(coord, 2, 2))
-                    if pr and pf then inspectTileGui(sqGui, pr, pf) end
+                    if pr and pf then scanTileGui(sq, pr, pf) end
                 end
             elseif boardInfo.Type == "2D_GRID" and boardInfo.GridTiles then
                 for pr = 1, 8 do
                     for pf = 1, 8 do
-                        local sqGui = boardInfo.GridTiles[pr][pf]
-                        if sqGui then inspectTileGui(sqGui, pr, pf) end
+                        local sq = boardInfo.GridTiles[pr][pf]
+                        if sq then scanTileGui(sq, pr, pf) end
                     end
                 end
             end
 
+            resolveMissingColors(allItems)
             if shouldAutoOrient and boardInfo.Type == "2D_GRID" then
                 autoDetectOrientation(rawPhysical, config)
                 rot = config.BoardRotation
@@ -894,32 +1035,30 @@ Modules.PieceRecognition = (function()
 
             for pr = 1, 8 do
                 for pf = 1, 8 do
-                    local item = rawPhysical[pr][pf]
-                    if item then
+                    local it = rawPhysical[pr][pf]
+                    if it then
                         local r, f = pr, pf
                         if boardInfo.Type == "2D_GRID" then
                             r, f = Modules.ChessBoardDetector.PhysicalToLogical(pr, pf, rot)
                         end
-                        rawSlots[r][f] = item
+                        rawSlots[r][f] = it
                     end
                 end
             end
         end
 
-        -- Tự học định danh quân cờ nếu bàn đang ở trạng thái khai cuộc
         tryBindStartingLayout(rawSlots)
 
         local pieceCount = 0
         for r = 1, 8 do
             for f = 1, 8 do
-                local item = rawSlots[r][f]
-                if item and item.Code then
-                    grid[r][f] = item.Code
+                local it = rawSlots[r][f]
+                if it and it.Code then
+                    grid[r][f] = it.Code
                     pieceCount = pieceCount + 1
                 end
             end
         end
-
         return grid, pieceCount
     end
 
@@ -931,6 +1070,7 @@ end)()
 -- ============================================================================
 Modules.ChessPosition = (function()
     local Position = {}
+    local START_SIGNATURE = "rnbqkbnr/pppppppp/......../......../......../......../PPPPPPPP/RNBQKBNR"
 
     function Position.New()
         return {
@@ -949,8 +1089,8 @@ Modules.ChessPosition = (function()
         for r = 8, 1, -1 do
             local rowStr = ""
             for f = 1, 8 do
-                local cell = grid[r][f]
-                rowStr = rowStr .. (cell ~= "" and cell or ".")
+                local c = grid[r][f]
+                rowStr = rowStr .. (c ~= "" and c or ".")
             end
             parts[#parts + 1] = rowStr
         end
@@ -962,9 +1102,8 @@ Modules.ChessPosition = (function()
         local wK, bK = 0, 0
         for r = 1, 8 do
             for f = 1, 8 do
-                local p = grid[r][f]
-                if p == "K" then wK = wK + 1
-                elseif p == "k" then bK = bK + 1 end
+                if grid[r][f] == "K" then wK = wK + 1
+                elseif grid[r][f] == "k" then bK = bK + 1 end
             end
         end
         return wK == 1 and bK == 1
@@ -986,26 +1125,35 @@ Modules.ChessPosition = (function()
             return false
         end
 
+        -- Tự động reset trạng thái nếu phát hiện ván mới (thế cờ khai cuộc chuẩn)
+        if newSig == START_SIGNATURE then
+            posState.Turn = forceTurn and turnOverride or "w"
+            posState.Castling = {K = true, Q = true, k = true, q = true}
+            posState.EnPassant = "-"
+            posState.HalfMoveClock = 0
+            posState.FullMoveNumber = 1
+            posState.Grid = newGrid
+            posState.BoardSignature = newSig
+            return true
+        end
+
         local oldGrid = posState.Grid
         posState.EnPassant = "-"
 
         if oldGrid then
-            local disappeared = {}
-            local appeared = {}
+            local disappeared, appeared = {}, {}
             local movedSide = nil
 
             for r = 1, 8 do
                 for f = 1, 8 do
-                    local o = oldGrid[r][f]
-                    local n = newGrid[r][f]
+                    local o, n = oldGrid[r][f], newGrid[r][f]
                     if o ~= n then
-                        if o ~= "" then table.insert(disappeared, {r = r, f = f, piece = o}) end
-                        if n ~= "" then table.insert(appeared, {r = r, f = f, piece = n}) end
+                        if o ~= "" then disappeared[#disappeared + 1] = {r = r, f = f, piece = o} end
+                        if n ~= "" then appeared[#appeared + 1] = {r = r, f = f, piece = n} end
                     end
                 end
             end
 
-            -- Nhận diện phe vừa đi (ưu tiên Vua nếu là nhập thành)
             for _, ap in ipairs(appeared) do
                 if string.lower(ap.piece) == "k" then
                     movedSide = (ap.piece == "K") and "w" or "b"
@@ -1019,12 +1167,9 @@ Modules.ChessPosition = (function()
 
             if movedSide and not forceTurn then
                 posState.Turn = (movedSide == "w") and "b" or "w"
-                if movedSide == "b" then
-                    posState.FullMoveNumber = posState.FullMoveNumber + 1
-                end
+                if movedSide == "b" then posState.FullMoveNumber = posState.FullMoveNumber + 1 end
             end
 
-            -- Nhận diện bắt tốt qua đường (En Passant)
             if #disappeared == 1 and #appeared == 1 then
                 local d, a = disappeared[1], appeared[1]
                 if d.piece == "P" and a.piece == "P" and d.f == a.f and d.r == 2 and a.r == 4 then
@@ -1043,11 +1188,8 @@ Modules.ChessPosition = (function()
             posState.Turn = forceTurn and turnOverride or "w"
         end
 
-        if forceTurn then
-            posState.Turn = turnOverride
-        end
+        if forceTurn then posState.Turn = turnOverride end
 
-        -- Cập nhật quyền nhập thành
         if newGrid[1][5] ~= "K" then posState.Castling.K = false posState.Castling.Q = false end
         if newGrid[1][8] ~= "R" then posState.Castling.K = false end
         if newGrid[1][1] ~= "R" then posState.Castling.Q = false end
@@ -1073,11 +1215,9 @@ Modules.FENGenerator = (function()
         if not posState or not posState.Grid then
             return "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
         end
-
         local ranks = {}
         for r = 8, 1, -1 do
-            local rowStr = ""
-            local empty = 0
+            local rowStr, empty = "", 0
             for f = 1, 8 do
                 local p = posState.Grid[r][f]
                 if p == "" then
@@ -1091,18 +1231,18 @@ Modules.FENGenerator = (function()
             ranks[#ranks + 1] = rowStr
         end
 
-        local castling = ""
-        if posState.Castling.K then castling = castling .. "K" end
-        if posState.Castling.Q then castling = castling .. "Q" end
-        if posState.Castling.k then castling = castling .. "k" end
-        if posState.Castling.q then castling = castling .. "q" end
-        if castling == "" then castling = "-" end
+        local c = ""
+        if posState.Castling.K then c = c .. "K" end
+        if posState.Castling.Q then c = c .. "Q" end
+        if posState.Castling.k then c = c .. "k" end
+        if posState.Castling.q then c = c .. "q" end
+        if c == "" then c = "-" end
 
         return string.format(
             "%s %s %s %s %d %d",
             table.concat(ranks, "/"),
             posState.Turn or "w",
-            castling,
+            c,
             posState.EnPassant or "-",
             posState.HalfMoveClock or 0,
             posState.FullMoveNumber or 1
@@ -1113,20 +1253,18 @@ Modules.FENGenerator = (function()
 end)()
 
 -- ============================================================================
--- MODULE 5: STOCKFISH BRIDGE (LOCAL UCI -> LICHESS -> STOCKFISH.ONLINE -> LUA ENGINE)
+-- MODULE 5: STOCKFISH BRIDGE (ZERO-HANG CLOUD + LOCAL + FAST TIME-SLICED LUA)
 -- ============================================================================
 Modules.StockfishBridge = (function()
-    local Bridge = {
-        LocalBridgeCooldownUntil = 0
-    }
+    local Bridge = {}
 
     local httpRequest = (type(request) == "function" and request)
         or (type(http_request) == "function" and http_request)
         or (syn and type(syn.request) == "function" and syn.request)
         or (http and type(http.request) == "function" and http.request)
+        or (fluxus and type(fluxus.request) == "function" and fluxus.request)
         or nil
 
-    -- Bảng giá trị quân & điểm vị trí trung tâm cho Embedded Luau Engine (hệ quy chiếu Trắng + / Đen -)
     local PIECE_VAL = {
         P = 100, N = 320, B = 330, R = 500, Q = 900, K = 20000,
         p = -100, n = -320, b = -330, r = -500, q = -900, k = -20000
@@ -1154,123 +1292,98 @@ Modules.StockfishBridge = (function()
         {-50,-40,-30,-30,-30,-30,-40,-50}
     }
 
-    local function isWhite(p) return p ~= "" and p == string.upper(p) end
-    local function isBlack(p) return p ~= "" and p == string.lower(p) end
+    local function isW(p) return p ~= "" and p == string.upper(p) end
+    local function isB(p) return p ~= "" and p == string.lower(p) end
     local function alg(r, f) return string.char(string.byte("a") + f - 1) .. tostring(r) end
 
-    local function cloneGrid(grid)
-        local g = {}
-        for r = 1, 8 do
-            g[r] = {grid[r][1], grid[r][2], grid[r][3], grid[r][4], grid[r][5], grid[r][6], grid[r][7], grid[r][8]}
-        end
-        return g
+    local function cloneGrid(g)
+        local n = {}
+        for r = 1, 8 do n[r] = {g[r][1], g[r][2], g[r][3], g[r][4], g[r][5], g[r][6], g[r][7], g[r][8]} end
+        return n
     end
 
-    -- Kiểm tra ô (tr, tf) có đang bị phe byWhite tấn công không (đảm bảo nước đi 100% hợp lệ)
     local function isSquareAttacked(grid, tr, tf, byWhite)
-        local pawnDir = byWhite and -1 or 1
-        local pawnChar = byWhite and "P" or "p"
-        local pr = tr + pawnDir
+        local pDir = byWhite and -1 or 1
+        local pCh = byWhite and "P" or "p"
+        local pr = tr + pDir
         if pr >= 1 and pr <= 8 then
-            if tf - 1 >= 1 and grid[pr][tf - 1] == pawnChar then return true end
-            if tf + 1 <= 8 and grid[pr][tf + 1] == pawnChar then return true end
+            if tf > 1 and grid[pr][tf - 1] == pCh then return true end
+            if tf < 8 and grid[pr][tf + 1] == pCh then return true end
         end
 
-        local knightChar = byWhite and "N" or "n"
+        local nCh = byWhite and "N" or "n"
         for _, d in ipairs({{-2,-1},{-2,1},{-1,-2},{-1,2},{1,-2},{1,2},{2,-1},{2,1}}) do
             local nr, nf = tr + d[1], tf + d[2]
-            if nr >= 1 and nr <= 8 and nf >= 1 and nf <= 8 and grid[nr][nf] == knightChar then
-                return true
-            end
+            if nr >= 1 and nr <= 8 and nf >= 1 and nf <= 8 and grid[nr][nf] == nCh then return true end
         end
 
-        local kingChar = byWhite and "K" or "k"
+        local kCh = byWhite and "K" or "k"
         for dr = -1, 1 do
             for df = -1, 1 do
                 if dr ~= 0 or df ~= 0 then
                     local nr, nf = tr + dr, tf + df
-                    if nr >= 1 and nr <= 8 and nf >= 1 and nf <= 8 and grid[nr][nf] == kingChar then
-                        return true
-                    end
+                    if nr >= 1 and nr <= 8 and nf >= 1 and nf <= 8 and grid[nr][nf] == kCh then return true end
                 end
             end
         end
 
-        local bChar, rChar, qChar = byWhite and "B" or "b", byWhite and "R" or "r", byWhite and "Q" or "q"
+        local bCh, rCh, qCh = byWhite and "B" or "b", byWhite and "R" or "r", byWhite and "Q" or "q"
         for _, d in ipairs({{1,1},{1,-1},{-1,1},{-1,-1}}) do
-            for step = 1, 7 do
-                local nr, nf = tr + d[1] * step, tf + d[2] * step
+            for s = 1, 7 do
+                local nr, nf = tr + d[1] * s, tf + d[2] * s
                 if nr < 1 or nr > 8 or nf < 1 or nf > 8 then break end
                 local p = grid[nr][nf]
-                if p ~= "" then
-                    if p == bChar or p == qChar then return true end
-                    break
-                end
+                if p ~= "" then if p == bCh or p == qCh then return true end break end
             end
         end
-
         for _, d in ipairs({{1,0},{-1,0},{0,1},{0,-1}}) do
-            for step = 1, 7 do
-                local nr, nf = tr + d[1] * step, tf + d[2] * step
+            for s = 1, 7 do
+                local nr, nf = tr + d[1] * s, tf + d[2] * s
                 if nr < 1 or nr > 8 or nf < 1 or nf > 8 then break end
                 local p = grid[nr][nf]
-                if p ~= "" then
-                    if p == rChar or p == qChar then return true end
-                    break
-                end
+                if p ~= "" then if p == rCh or p == qCh then return true end break end
             end
         end
-
         return false
     end
 
     local function isKingInCheck(grid, whiteKing)
-        local kChar = whiteKing and "K" or "k"
+        local kCh = whiteKing and "K" or "k"
         for r = 1, 8 do
             for f = 1, 8 do
-                if grid[r][f] == kChar then
-                    return isSquareAttacked(grid, r, f, not whiteKing)
-                end
+                if grid[r][f] == kCh then return isSquareAttacked(grid, r, f, not whiteKing) end
             end
         end
         return false
     end
 
     local function applyMove(grid, m)
-        local nextG = cloneGrid(grid)
-        local piece = nextG[m.r1][m.f1]
-        nextG[m.r1][m.f1] = ""
-        if m.promo then
-            nextG[m.r2][m.f2] = isWhite(piece) and string.upper(m.promo) or string.lower(m.promo)
-        else
-            nextG[m.r2][m.f2] = piece
-        end
-        -- Xử lý nhập thành
-        if m.castle == "K" then nextG[1][8] = "" nextG[1][6] = "R"
-        elseif m.castle == "Q" then nextG[1][1] = "" nextG[1][4] = "R"
-        elseif m.castle == "k" then nextG[8][8] = "" nextG[8][6] = "r"
-        elseif m.castle == "q" then nextG[8][1] = "" nextG[8][4] = "r"
-        end
-        return nextG
+        local ng = cloneGrid(grid)
+        local piece = ng[m.r1][m.f1]
+        ng[m.r1][m.f1] = ""
+        ng[m.r2][m.f2] = m.promo and (isW(piece) and string.upper(m.promo) or string.lower(m.promo)) or piece
+        if m.castle == "K" then ng[1][8] = "" ng[1][6] = "R"
+        elseif m.castle == "Q" then ng[1][1] = "" ng[1][4] = "R"
+        elseif m.castle == "k" then ng[8][8] = "" ng[8][6] = "r"
+        elseif m.castle == "q" then ng[8][1] = "" ng[8][4] = "r" end
+        return ng
     end
 
     local function generateLegalMoves(grid, turn, castling)
         local pseudo = {}
-        local isW = (turn == "w")
+        local white = (turn == "w")
 
         local function tryAdd(r1, f1, r2, f2, promo, castle)
             if r2 < 1 or r2 > 8 or f2 < 1 or f2 > 8 then return false end
             local target = grid[r2][f2]
             if target ~= "" then
-                if (isW and isWhite(target)) or (not isW and isBlack(target)) then return false end
+                if (white and isW(target)) or (not white and isB(target)) then return false end
             end
             local capVal = target ~= "" and math.abs(PIECE_VAL[target] or 0) or 0
-            local moveScore = capVal * 10 - math.abs(PIECE_VAL[grid[r1][f1]] or 0)
             pseudo[#pseudo + 1] = {
-                r1 = r1, f1 = f1, r2 = r2, f2 = f2,
-                promo = promo, castle = castle,
+                r1 = r1, f1 = f1, r2 = r2, f2 = f2, promo = promo, castle = castle,
                 uci = alg(r1, f1) .. alg(r2, f2) .. (promo or ""),
-                orderScore = moveScore
+                orderScore = capVal * 10 - math.abs(PIECE_VAL[grid[r1][f1]] or 0)
             }
             return (target == "")
         end
@@ -1278,26 +1391,23 @@ Modules.StockfishBridge = (function()
         for r = 1, 8 do
             for f = 1, 8 do
                 local p = grid[r][f]
-                if p ~= "" and ((isW and isWhite(p)) or (not isW and isBlack(p))) then
+                if p ~= "" and ((white and isW(p)) or (not white and isB(p))) then
                     local pt = string.lower(p)
                     if pt == "p" then
-                        local dir = isW and 1 or -1
-                        local startR, promoR = isW and 2 or 7, isW and 8 or 1
+                        local dir = white and 1 or -1
+                        local startR, promoR = white and 2 or 7, white and 8 or 1
                         if r + dir >= 1 and r + dir <= 8 and grid[r + dir][f] == "" then
-                            if r + dir == promoR then
-                                tryAdd(r, f, r + dir, f, "q")
+                            if r + dir == promoR then tryAdd(r, f, r + dir, f, "q")
                             else
                                 tryAdd(r, f, r + dir, f)
-                                if r == startR and grid[r + 2 * dir][f] == "" then
-                                    tryAdd(r, f, r + 2 * dir, f)
-                                end
+                                if r == startR and grid[r + 2 * dir][f] == "" then tryAdd(r, f, r + 2 * dir, f) end
                             end
                         end
                         for _, df in ipairs({-1, 1}) do
                             local nr, nf = r + dir, f + df
                             if nr >= 1 and nr <= 8 and nf >= 1 and nf <= 8 then
                                 local t = grid[nr][nf]
-                                if t ~= "" and ((isW and isBlack(t)) or (not isW and isWhite(t))) then
+                                if t ~= "" and ((white and isB(t)) or (not white and isW(t))) then
                                     tryAdd(r, f, nr, nf, nr == promoR and "q" or nil)
                                 end
                             end
@@ -1313,7 +1423,7 @@ Modules.StockfishBridge = (function()
                             end
                         end
                         if castling then
-                            if isW and r == 1 and f == 5 and not isSquareAttacked(grid, 1, 5, false) then
+                            if white and r == 1 and f == 5 and not isSquareAttacked(grid, 1, 5, false) then
                                 if castling.K and grid[1][6] == "" and grid[1][7] == "" and grid[1][8] == "R"
                                     and not isSquareAttacked(grid, 1, 6, false) and not isSquareAttacked(grid, 1, 7, false) then
                                     tryAdd(1, 5, 1, 7, nil, "K")
@@ -1322,7 +1432,7 @@ Modules.StockfishBridge = (function()
                                     and not isSquareAttacked(grid, 1, 4, false) and not isSquareAttacked(grid, 1, 3, false) then
                                     tryAdd(1, 5, 1, 3, nil, "Q")
                                 end
-                            elseif (not isW) and r == 8 and f == 5 and not isSquareAttacked(grid, 8, 5, true) then
+                            elseif (not white) and r == 8 and f == 5 and not isSquareAttacked(grid, 8, 5, true) then
                                 if castling.k and grid[8][6] == "" and grid[8][7] == "" and grid[8][8] == "r"
                                     and not isSquareAttacked(grid, 8, 6, true) and not isSquareAttacked(grid, 8, 7, true) then
                                     tryAdd(8, 5, 8, 7, nil, "k")
@@ -1333,7 +1443,7 @@ Modules.StockfishBridge = (function()
                                 end
                             end
                         end
-                    elseif pt == "b" or pt == "r" or pt == "q" then
+                    else
                         local dirs = {}
                         if pt == "b" or pt == "q" then
                             dirs[#dirs+1]={1,1} dirs[#dirs+1]={1,-1} dirs[#dirs+1]={-1,1} dirs[#dirs+1]={-1,-1}
@@ -1342,8 +1452,8 @@ Modules.StockfishBridge = (function()
                             dirs[#dirs+1]={1,0} dirs[#dirs+1]={-1,0} dirs[#dirs+1]={0,1} dirs[#dirs+1]={0,-1}
                         end
                         for _, d in ipairs(dirs) do
-                            for step = 1, 7 do
-                                if not tryAdd(r, f, r + d[1] * step, f + d[2] * step) then break end
+                            for s = 1, 7 do
+                                if not tryAdd(r, f, r + d[1] * s, f + d[2] * s) then break end
                             end
                         end
                     end
@@ -1351,37 +1461,35 @@ Modules.StockfishBridge = (function()
             end
         end
 
-        -- Sắp xếp MVV-LVA trước để cắt tỉa Alpha-Beta mạnh hơn
         table.sort(pseudo, function(a, b) return a.orderScore > b.orderScore end)
 
-        -- Lọc bỏ nước đi làm Vua của chính mình bị chiếu
         local legal = {}
         for _, m in ipairs(pseudo) do
-            local nextG = applyMove(grid, m)
-            if not isKingInCheck(nextG, isW) then
-                m.nextGrid = nextG
+            local ng = applyMove(grid, m)
+            if not isKingInCheck(ng, white) then
+                m.nextGrid = ng
                 legal[#legal + 1] = m
             end
         end
         return legal
     end
 
-    local function evaluateGrid(grid)
+    local function evalGrid(grid)
         local score = 0
         for r = 1, 8 do
             for f = 1, 8 do
                 local p = grid[r][f]
                 if p ~= "" then
                     score = score + (PIECE_VAL[p] or 0)
-                    local isW = isWhite(p)
-                    local pstR = isW and r or (9 - r)
+                    local white = isW(p)
+                    local pstR = white and r or (9 - r)
                     local pt = string.lower(p)
                     if pt == "p" then
-                        score = score + (isW and PAWN_PST[pstR][f] or -PAWN_PST[pstR][f])
+                        score = score + (white and PAWN_PST[pstR][f] or -PAWN_PST[pstR][f])
                     elseif pt == "n" then
-                        score = score + (isW and KNIGHT_PST[pstR][f] or -KNIGHT_PST[pstR][f])
+                        score = score + (white and KNIGHT_PST[pstR][f] or -KNIGHT_PST[pstR][f])
                     elseif (r == 4 or r == 5) and (f >= 3 and f <= 6) then
-                        score = score + (isW and 12 or -12)
+                        score = score + (white and 12 or -12)
                     end
                 end
             end
@@ -1390,28 +1498,37 @@ Modules.StockfishBridge = (function()
     end
 
     local function runEmbeddedFallback(posState, config, cancelToken)
-        local isW = (posState.Turn == "w")
+        local white = (posState.Turn == "w")
         local rootMoves = generateLegalMoves(posState.Grid, posState.Turn, posState.Castling)
         if #rootMoves == 0 then
-            return {
-                Success = true,
-                Source = "Embedded Luau Engine",
-                Depth = 0,
-                Nodes = 0,
-                Lines = {}
-            }
+            return {Success = true, Source = "Embedded Luau Engine", Depth = 0, Nodes = 0, Lines = {}}
         end
 
         local nodes = 0
+        local deadline = os.clock() + math.clamp((config.MoveTimeMs or 1000) / 1000, 0.4, 2.5)
+        local sliceStart = os.clock()
+
+        local function yieldIfNeeded()
+            if os.clock() - sliceStart >= 0.011 then
+                RunService.Heartbeat:Wait()
+                sliceStart = os.clock()
+            end
+        end
+
         local function alphaBeta(grid, depth, alpha, beta, maximizing)
             nodes = nodes + 1
-            if depth == 0 then return evaluateGrid(grid) end
+            if cancelToken.Cancelled or os.clock() >= deadline then
+                return evalGrid(grid)
+            end
+            if depth == 0 then return evalGrid(grid) end
+            yieldIfNeeded()
+
             local moves = generateLegalMoves(grid, maximizing and "w" or "b", nil)
             if #moves == 0 then
                 if isKingInCheck(grid, maximizing) then
                     return maximizing and (-19000 - depth) or (19000 + depth)
                 end
-                return 0 -- Hòa Pat (Stalemate)
+                return 0
             end
 
             if maximizing then
@@ -1436,100 +1553,90 @@ Modules.StockfishBridge = (function()
         end
 
         local scored = {}
-        local searchDepth = 2 -- Tổng 3 ply (1 ply gốc + 2 ply alpha-beta), mượt 60fps trên mobile
-        for i, m in ipairs(rootMoves) do
+        for _, m in ipairs(rootMoves) do
             if cancelToken.Cancelled then return nil end
-            local cp = alphaBeta(m.nextGrid, searchDepth, -999999, 999999, not isW)
-            local mate = nil
-            if math.abs(cp) >= 18000 then
-                mate = (cp > 0) and 2 or -2
-            end
+            local cp = alphaBeta(m.nextGrid, 2, -999999, 999999, not white)
+            local mate = (math.abs(cp) >= 18000) and ((cp > 0) and 2 or -2) or nil
             scored[#scored + 1] = {Move = m.uci, Cp = cp, Mate = mate, PV = m.uci}
-            if i % 4 == 0 then RunService.Heartbeat:Wait() end
+            yieldIfNeeded()
+            if os.clock() >= deadline and #scored >= config.MultiPV then break end
         end
 
-        table.sort(scored, function(a, b)
-            return isW and (a.Cp > b.Cp) or (a.Cp < b.Cp)
-        end)
-
-        local topLines = {}
-        for i = 1, math.min(config.MultiPV, #scored) do
-            topLines[i] = scored[i]
-        end
+        table.sort(scored, function(a, b) return white and (a.Cp > b.Cp) or (a.Cp < b.Cp) end)
+        local top = {}
+        for i = 1, math.min(config.MultiPV, #scored) do top[i] = scored[i] end
 
         return {
             Success = true,
-            Source = "Embedded Luau Engine",
-            Depth = searchDepth + 1,
+            Source = "Embedded Luau AI",
+            Depth = 3,
             Nodes = nodes,
-            Lines = topLines
+            Lines = top
         }
     end
 
     function Bridge.Analyze(fen, posState, config, cancelToken)
-        local now = os.clock()
-
-        -- Tầng 1: Local Stockfish UCI HTTP Bridge (bỏ qua 60s nếu không chạy server cục bộ)
-        if httpRequest and (config.BridgeMode == "LOCAL_BRIDGE" or (config.BridgeMode == "AUTO" and now >= Bridge.LocalBridgeCooldownUntil)) then
+        -- 1. Local UCI Bridge (chỉ gọi khi người dùng bật Mode: LOCAL để tránh treo 127.0.0.1)
+        if httpRequest and config.BridgeMode == "LOCAL" then
             local ok, res = pcall(function()
                 return httpRequest({
                     Url = config.LocalBridgeUrl,
                     Method = "POST",
                     Headers = {["Content-Type"] = "application/json"},
                     Body = HttpService:JSONEncode({
-                        fen = fen,
-                        depth = config.Depth,
-                        movetime = config.MoveTimeMs,
-                        multipv = config.MultiPV
+                        fen = fen, depth = config.Depth,
+                        movetime = config.MoveTimeMs, multipv = config.MultiPV
                     })
                 })
             end)
             if cancelToken.Cancelled then return nil end
             if ok and res and res.StatusCode == 200 and res.Body then
                 local pOk, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
-                if pOk and data and data.lines and #data.lines > 0 then
+                if pOk and type(data) == "table" and type(data.lines) == "table" and #data.lines > 0 then
                     return {
                         Success = true,
                         Source = "Stockfish Local UCI",
-                        Depth = data.depth or config.Depth,
-                        Nodes = data.nodes or 0,
+                        Depth = tonumber(data.depth) or config.Depth,
+                        Nodes = tonumber(data.nodes) or 0,
                         Lines = data.lines
                     }
                 end
-            else
-                Bridge.LocalBridgeCooldownUntil = now + 60
             end
         end
 
-        -- Tầng 2: Lichess Cloud Eval API (Hỗ trợ MultiPV 3 tức thì cho thế cờ phổ biến)
-        if httpRequest and (config.BridgeMode == "CLOUD_API" or config.BridgeMode == "AUTO") then
+        -- 2. Cloud Stockfish APIs (Lichess MultiPV -> Stockfish.online)
+        if httpRequest and config.BridgeMode == "AUTO" then
             local encodedFen = HttpService:UrlEncode(fen)
-            local lichessUrl = string.format("%s?fen=%s&multiPv=%d", config.LichessCloudUrl, encodedFen, config.MultiPV)
+
+            -- Lichess Cloud Eval (nhanh nhất, hỗ trợ sẵn MultiPV 3)
             local okL, resL = pcall(function()
-                return httpRequest({Url = lichessUrl, Method = "GET"})
+                return httpRequest({
+                    Url = string.format("%s?fen=%s&multiPv=%d", config.LichessCloudUrl, encodedFen, config.MultiPV),
+                    Method = "GET"
+                })
             end)
             if cancelToken.Cancelled then return nil end
-
             if okL and resL and resL.StatusCode == 200 and resL.Body then
                 local pOk, data = pcall(function() return HttpService:JSONDecode(resL.Body) end)
-                if pOk and data and data.pvs and #data.pvs > 0 then
+                if pOk and type(data) == "table" and type(data.pvs) == "table" and #data.pvs > 0 then
                     local lines = {}
                     for i = 1, math.min(config.MultiPV, #data.pvs) do
                         local pv = data.pvs[i]
-                        local firstMove = string.match(tostring(pv.moves or ""), "^([a-h][1-8][a-h][1-8][qrbn]?)")
-                        if firstMove then
+                        local mStr = type(pv) == "table" and tostring(pv.moves or "") or ""
+                        local first = string.match(mStr, "^([a-h][1-8][a-h][1-8][qrbn]?)")
+                        if first then
                             lines[#lines + 1] = {
-                                Move = firstMove,
+                                Move = first,
                                 Cp = tonumber(pv.cp) or 0,
                                 Mate = tonumber(pv.mate),
-                                PV = tostring(pv.moves)
+                                PV = mStr
                             }
                         end
                     end
                     if #lines > 0 then
                         return {
                             Success = true,
-                            Source = "Stockfish Cloud (Lichess)",
+                            Source = "Stockfish Cloud",
                             Depth = tonumber(data.depth) or config.Depth,
                             Nodes = (tonumber(data.knodes) or 0) * 1000,
                             Lines = lines
@@ -1538,31 +1645,34 @@ Modules.StockfishBridge = (function()
                 end
             end
 
-            -- Tầng 3: Stockfish.online API (Phân tích mọi thế cờ bất kỳ)
-            local sfUrl = string.format("%s?fen=%s&depth=%d", config.StockfishOnlineUrl, encodedFen, math.min(config.Depth, 15))
+            -- Stockfish.online API (tính toán cho mọi thế cờ chưa có trên Lichess)
             local okS, resS = pcall(function()
-                return httpRequest({Url = sfUrl, Method = "GET"})
+                return httpRequest({
+                    Url = string.format("%s?fen=%s&depth=%d", config.StockfishOnlineUrl, encodedFen, math.min(config.Depth, 15)),
+                    Method = "GET"
+                })
             end)
             if cancelToken.Cancelled then return nil end
-
             if okS and resS and resS.StatusCode == 200 and resS.Body then
                 local pOk, data = pcall(function() return HttpService:JSONDecode(resS.Body) end)
-                if pOk and data and data.success then
-                    local bestMove = string.match(tostring(data.bestmove or ""), "bestmove%s+([a-h][1-8][a-h][1-8][qrbn]?)")
-                        or string.match(tostring(data.bestmove or ""), "^([a-h][1-8][a-h][1-8][qrbn]?)")
-                    if bestMove then
-                        local cp = data.evaluation and math.floor(tonumber(data.evaluation) * 100) or 0
+                if pOk and type(data) == "table" and data.success then
+                    local rawBm = tostring(data.bestmove or "")
+                    local bm = string.match(rawBm, "bestmove%s+([a-h][1-8][a-h][1-8][qrbn]?)")
+                        or string.match(rawBm, "^([a-h][1-8][a-h][1-8][qrbn]?)")
+                    if bm then
+                        local evalNum = tonumber(data.evaluation)
+                        local cp = evalNum and math.floor(evalNum * 100) or 0
                         local mate = tonumber(data.mate)
                         return {
                             Success = true,
-                            Source = "Stockfish Online API",
+                            Source = "Stockfish Online",
                             Depth = math.min(config.Depth, 15),
                             Nodes = 0,
                             Lines = {{
-                                Move = bestMove,
+                                Move = bm,
                                 Cp = cp,
                                 Mate = mate,
-                                PV = tostring(data.continuation or bestMove)
+                                PV = tostring(data.continuation or bm)
                             }}
                         }
                     end
@@ -1570,7 +1680,7 @@ Modules.StockfishBridge = (function()
             end
         end
 
-        -- Tầng 4: Embedded Luau Engine (Hoạt động cả khi mất mạng)
+        -- 3. Fallback Embedded Luau AI (không bao giờ lỗi mạng)
         if cancelToken.Cancelled then return nil end
         return runEmbeddedFallback(posState, config, cancelToken)
     end
@@ -1604,7 +1714,7 @@ Modules.ChessAnalyzer = (function()
     function Analyzer.RequestAnalysis(fen, posState, config, onStatus, onComplete)
         Analyzer.CancelCurrent()
 
-        local cacheKey = string.format("%s_d%d_pv%d", fen, config.Depth, config.MultiPV)
+        local cacheKey = string.format("%s_%s_d%d_pv%d", fen, config.BridgeMode, config.Depth, config.MultiPV)
         if Analyzer.Cache[cacheKey] then
             Analyzer.LastResult = Analyzer.Cache[cacheKey]
             onStatus("Cached • " .. Analyzer.LastResult.Source)
@@ -1614,16 +1724,21 @@ Modules.ChessAnalyzer = (function()
 
         local token = {Cancelled = false}
         Analyzer.CurrentToken = token
-        onStatus("Analyzing (Depth " .. config.Depth .. ")...")
+        onStatus("Analyzing (" .. config.BridgeMode .. " D" .. config.Depth .. ")...")
 
         task.spawn(function()
-            local result = Modules.StockfishBridge.Analyze(fen, posState, config, token)
-            if token.Cancelled or not result then return end
+            local ok, result = pcall(function()
+                return Modules.StockfishBridge.Analyze(fen, posState, config, token)
+            end)
+            if token.Cancelled then return end
+            if not ok or not result then
+                onStatus("Engine error, retrying...")
+                return
+            end
 
-            -- Giới hạn bộ nhớ Cache (LRU cơ bản)
             if #Analyzer.CacheOrder >= config.MaxCacheEntries then
-                local oldestKey = table.remove(Analyzer.CacheOrder, 1)
-                if oldestKey then Analyzer.Cache[oldestKey] = nil end
+                local oldest = table.remove(Analyzer.CacheOrder, 1)
+                if oldest then Analyzer.Cache[oldest] = nil end
             end
             Analyzer.Cache[cacheKey] = result
             Analyzer.CacheOrder[#Analyzer.CacheOrder + 1] = cacheKey
@@ -1638,7 +1753,7 @@ Modules.ChessAnalyzer = (function()
 end)()
 
 -- ============================================================================
--- MODULE 7: ARROW RENDERER (HỖ TRỢ ĐẦY ĐỦ CẢ MŨI TÊN 3D & MŨI TÊN 2D GUI)
+-- MODULE 7: ARROW RENDERER (3D CHEVRON & 2D GUI NON-BLOCKING)
 -- ============================================================================
 Modules.ArrowRenderer = (function()
     local Renderer = {
@@ -1649,6 +1764,8 @@ Modules.ArrowRenderer = (function()
 
     local function ensure3DFolder()
         if Renderer.Folder3D and Renderer.Folder3D.Parent then return Renderer.Folder3D end
+        local old = Workspace:FindFirstChild("ChessAssistantArrows")
+        if old then old:Destroy() end
         local f = Instance.new("Folder")
         f.Name = "ChessAssistantArrows"
         f.Parent = Workspace
@@ -1658,14 +1775,15 @@ Modules.ArrowRenderer = (function()
 
     local function ensure2DOverlay()
         if Renderer.Overlay2D and Renderer.Overlay2D.Parent then return Renderer.Overlay2D end
-        local old = PlayerGui:FindFirstChild("RobloxChessArrows2D")
+        local parentGui = GetSafeGuiParent()
+        local old = parentGui:FindFirstChild("RobloxChessArrows2D")
         if old then old:Destroy() end
         local sg = Instance.new("ScreenGui")
         sg.Name = "RobloxChessArrows2D"
         sg.IgnoreGuiInset = true
         sg.ResetOnSpawn = false
-        sg.DisplayOrder = 50
-        sg.Parent = PlayerGui
+        sg.DisplayOrder = 999
+        sg.Parent = parentGui
         Renderer.Overlay2D = sg
         return sg
     end
@@ -1687,7 +1805,7 @@ Modules.ArrowRenderer = (function()
         if not state then Renderer.Clear() end
     end
 
-    local function make3DFlatPart(parent, name, color, transparency, size, cf)
+    local function make3DPart(parent, name, color, trans, size, cf)
         local p = Instance.new("Part")
         p.Name = name
         p.Anchored = true
@@ -1697,21 +1815,20 @@ Modules.ArrowRenderer = (function()
         p.CastShadow = false
         p.Material = Enum.Material.Neon
         p.Color = color
-        p.Transparency = transparency
+        p.Transparency = trans
         p.Size = size
         p.CFrame = cf
         p.Parent = parent
         return p
     end
 
-    -- Vẽ mũi tên 3D phẳng bằng thân + 2 cánh mũi tên Chevron (không bao giờ lệch hướng)
     local function create3DArrow(parent, p1, p2, color, rankIdx, tileSize)
         local diff = p2 - p1
         local dist = diff.Magnitude
         if dist < 0.15 then return end
 
         local dir = diff.Unit
-        local yLift = 0.03 * (4 - rankIdx)
+        local yLift = 0.035 * (4 - rankIdx)
         local startPos = p1 + Vector3.new(0, yLift, 0)
         local endPos = p2 + Vector3.new(0, yLift, 0)
 
@@ -1720,25 +1837,21 @@ Modules.ArrowRenderer = (function()
         local bladeLen = math.clamp(ts * 0.34, 0.35, dist * 0.45)
         local trans = (rankIdx == 1) and 0.15 or 0.38
 
-        -- Vòng đánh dấu ô xuất phát & ô đích (phẳng sát mặt bàn, không che quân)
-        local padSize = Vector3.new(ts * 0.34, 0.025, ts * 0.34)
-        make3DFlatPart(parent, "StartPad_" .. rankIdx, color, trans + 0.25, padSize, CFrame.new(startPos))
-        make3DFlatPart(parent, "EndPad_" .. rankIdx, color, trans + 0.15, padSize * 1.15, CFrame.new(endPos))
+        local padSize = Vector3.new(ts * 0.32, 0.025, ts * 0.32)
+        make3DPart(parent, "Start_" .. rankIdx, color, trans + 0.25, padSize, CFrame.new(startPos))
+        make3DPart(parent, "End_" .. rankIdx, color, trans + 0.12, padSize * 1.15, CFrame.new(endPos))
 
-        -- Thân mũi tên
         local shaftLen = math.max(0.08, dist - bladeLen * 0.45)
         local shaftCF = CFrame.lookAt(startPos + dir * (shaftLen * 0.5), endPos)
-        make3DFlatPart(parent, "Shaft_" .. rankIdx, color, trans, Vector3.new(shaftW, 0.035, shaftLen), shaftCF)
+        make3DPart(parent, "Shaft_" .. rankIdx, color, trans, Vector3.new(shaftW, 0.035, shaftLen), shaftCF)
 
-        -- 2 Cánh đầu mũi tên Chevron chụm chính xác tại endPos
         local tipCF = CFrame.lookAt(endPos, startPos)
-        local leftBladeCF = tipCF * CFrame.Angles(0, math.rad(34), 0) * CFrame.new(0, 0, -bladeLen * 0.5)
-        local rightBladeCF = tipCF * CFrame.Angles(0, math.rad(-34), 0) * CFrame.new(0, 0, -bladeLen * 0.5)
-        make3DFlatPart(parent, "HeadL_" .. rankIdx, color, trans, Vector3.new(shaftW * 0.9, 0.04, bladeLen), leftBladeCF)
-        make3DFlatPart(parent, "HeadR_" .. rankIdx, color, trans, Vector3.new(shaftW * 0.9, 0.04, bladeLen), rightBladeCF)
+        local leftCF = tipCF * CFrame.Angles(0, math.rad(34), 0) * CFrame.new(0, 0, -bladeLen * 0.5)
+        local rightCF = tipCF * CFrame.Angles(0, math.rad(-34), 0) * CFrame.new(0, 0, -bladeLen * 0.5)
+        make3DPart(parent, "HeadL_" .. rankIdx, color, trans, Vector3.new(shaftW * 0.9, 0.04, bladeLen), leftCF)
+        make3DPart(parent, "HeadR_" .. rankIdx, color, trans, Vector3.new(shaftW * 0.9, 0.04, bladeLen), rightCF)
     end
 
-    -- Vẽ mũi tên 2D mượt mà trên bàn cờ 2D GUI
     local function create2DArrow(parent, p1, p2, color, rankIdx, tilePx)
         local diff = p2 - p1
         local dist = diff.Magnitude
@@ -1750,21 +1863,21 @@ Modules.ArrowRenderer = (function()
         local bladeLen = math.clamp(tilePx * 0.34, 10, dist * 0.45)
         local trans = (rankIdx == 1) and 0.15 or 0.4
 
-        -- Điểm bắt đầu & kết thúc
-        local dotStart = Instance.new("Frame", parent)
-        dotStart.AnchorPoint = Vector2.new(0.5, 0.5)
-        dotStart.Position = UDim2.fromOffset(p1.X, p1.Y)
-        dotStart.Size = UDim2.fromOffset(thickness * 1.6, thickness * 1.6)
-        dotStart.BackgroundColor3 = color
-        dotStart.BackgroundTransparency = trans + 0.15
-        dotStart.BorderSizePixel = 0
-        dotStart.ZIndex = 10 - rankIdx
-        Instance.new("UICorner", dotStart).CornerRadius = UDim.new(1, 0)
+        local dot = Instance.new("Frame", parent)
+        dot.Active = false
+        dot.AnchorPoint = Vector2.new(0.5, 0.5)
+        dot.Position = UDim2.fromOffset(p1.X, p1.Y)
+        dot.Size = UDim2.fromOffset(thickness * 1.6, thickness * 1.6)
+        dot.BackgroundColor3 = color
+        dot.BackgroundTransparency = trans + 0.15
+        dot.BorderSizePixel = 0
+        dot.ZIndex = 10 - rankIdx
+        Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
 
-        -- Thân mũi tên 2D
         local shaftLen = math.max(2, dist - bladeLen * 0.3)
         local shaftMid = p1 + dir * (shaftLen * 0.5)
         local shaft = Instance.new("Frame", parent)
+        shaft.Active = false
         shaft.AnchorPoint = Vector2.new(0.5, 0.5)
         shaft.Position = UDim2.fromOffset(shaftMid.X, shaftMid.Y)
         shaft.Size = UDim2.fromOffset(shaftLen, thickness)
@@ -1775,12 +1888,12 @@ Modules.ArrowRenderer = (function()
         shaft.ZIndex = 10 - rankIdx
         Instance.new("UICorner", shaft).CornerRadius = UDim.new(1, 0)
 
-        -- 2 Cánh đầu mũi tên 2D
         for _, sign in ipairs({-1, 1}) do
             local rad = math.rad(angle + 180 + sign * 35)
             local bDir = Vector2.new(math.cos(rad), math.sin(rad))
             local bMid = p2 + bDir * (bladeLen * 0.5)
             local blade = Instance.new("Frame", parent)
+            blade.Active = false
             blade.AnchorPoint = Vector2.new(0.5, 0.5)
             blade.Position = UDim2.fromOffset(bMid.X, bMid.Y)
             blade.Size = UDim2.fromOffset(bladeLen, thickness * 0.9)
@@ -1795,9 +1908,7 @@ Modules.ArrowRenderer = (function()
 
     function Renderer.RenderLines(boardInfo, lines, config)
         Renderer.Clear()
-        if not Renderer.Visible or not config.ShowArrows or not boardInfo or not lines then
-            return
-        end
+        if not Renderer.Visible or not config.ShowArrows or not boardInfo or not lines then return end
 
         local is2D = (boardInfo.Type == "2D_NAMED" or boardInfo.Type == "2D_GRID")
         local container = is2D and ensure2DOverlay() or ensure3DFolder()
@@ -1807,22 +1918,16 @@ Modules.ArrowRenderer = (function()
             local line = lines[idx]
             local uci = line and line.Move
             if type(uci) == "string" and #uci >= 4 then
-                local fromAlg = string.sub(uci, 1, 2)
-                local toAlg = string.sub(uci, 3, 4)
+                local fromAlg, toAlg = string.sub(uci, 1, 2), string.sub(uci, 3, 4)
                 local color = config.ArrowColors[idx] or config.ArrowColors[1]
-
                 if is2D then
-                    local p1, tilePx = Modules.ChessBoardDetector.GetSquareScreenPosition(boardInfo, fromAlg, config.BoardRotation)
+                    local p1, tPx = Modules.ChessBoardDetector.GetSquareScreenPosition(boardInfo, fromAlg, config.BoardRotation)
                     local p2 = Modules.ChessBoardDetector.GetSquareScreenPosition(boardInfo, toAlg, config.BoardRotation)
-                    if p1 and p2 then
-                        create2DArrow(container, p1, p2, color, idx, tilePx)
-                    end
+                    if p1 and p2 then create2DArrow(container, p1, p2, color, idx, tPx) end
                 else
                     local p1 = Modules.ChessBoardDetector.GetSquareWorldPosition(boardInfo, fromAlg, config.BoardRotation)
                     local p2 = Modules.ChessBoardDetector.GetSquareWorldPosition(boardInfo, toAlg, config.BoardRotation)
-                    if p1 and p2 then
-                        create3DArrow(container, p1, p2, color, idx, tileSize3D)
-                    end
+                    if p1 and p2 then create3DArrow(container, p1, p2, color, idx, tileSize3D) end
                 end
             end
         end
@@ -1832,44 +1937,44 @@ Modules.ArrowRenderer = (function()
 end)()
 
 -- ============================================================================
--- MODULE 8: EVALUATION DISPLAY (HUD GỌN NHẸ, ĐẦY ĐỦ CÔNG CỤ ĐIỀU CHỈNH)
+-- MODULE 8: EVALUATION DISPLAY (HUD NHỎ GỌN, AN TOÀN TRÊN DELTA EXECUTOR)
 -- ============================================================================
 Modules.EvaluationDisplay = (function()
     local Display = {}
     local Elements = {}
 
     function Display.Create(config, callbacks)
-        local old = PlayerGui:FindFirstChild("RobloxChessAssistantUI")
+        local parentGui = GetSafeGuiParent()
+        local old = parentGui:FindFirstChild("RobloxChessAssistantUI")
         if old then old:Destroy() end
 
         local sg = Instance.new("ScreenGui")
         sg.Name = "RobloxChessAssistantUI"
         sg.IgnoreGuiInset = true
         sg.ResetOnSpawn = false
-        sg.DisplayOrder = 100
+        sg.DisplayOrder = 1000
         sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
         pcall(function() sg.AutoLocalize = false end)
-        sg.Parent = PlayerGui
+        sg.Parent = parentGui
         Elements.ScreenGui = sg
 
         local main = Instance.new("Frame", sg)
         main.Name = "AssistantPanel"
-        main.Size = UDim2.new(0, 295, 0, 382)
-        main.Position = UDim2.new(1, -312, 0.14, 0)
+        main.Size = UDim2.new(0, 295, 0, 412)
+        main.Position = UDim2.new(1, -312, 0.12, 0)
         main.BackgroundColor3 = Color3.fromRGB(13, 14, 19)
-        main.BackgroundTransparency = 0.06
+        main.BackgroundTransparency = 0.05
         main.BorderSizePixel = 0
         main.Active = true
         Instance.new("UICorner", main).CornerRadius = UDim.new(0, 12)
 
         local stroke = Instance.new("UIStroke", main)
-        stroke.Color = Color3.fromRGB(62, 68, 86)
+        stroke.Color = Color3.fromRGB(64, 70, 90)
         stroke.Thickness = 1.2
 
-        -- Header
         local header = Instance.new("Frame", main)
         header.Size = UDim2.new(1, 0, 0, 36)
-        header.BackgroundColor3 = Color3.fromRGB(22, 24, 33)
+        header.BackgroundColor3 = Color3.fromRGB(22, 24, 34)
         header.BorderSizePixel = 0
         Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
 
@@ -1888,9 +1993,9 @@ Modules.EvaluationDisplay = (function()
         minBtn.Position = UDim2.new(1, -34, 0.5, -12)
         minBtn.BackgroundColor3 = Color3.fromRGB(38, 42, 56)
         minBtn.Font = Enum.Font.GothamBold
-        minBtn.Text = "—"
+        minBtn.Text = "-"
         minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-        minBtn.TextSize = 12
+        minBtn.TextSize = 14
         Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
 
         local body = Instance.new("Frame", main)
@@ -1900,18 +2005,27 @@ Modules.EvaluationDisplay = (function()
         body.BackgroundTransparency = 1
 
         local statusLbl = Instance.new("TextLabel", body)
-        statusLbl.Size = UDim2.new(1, 0, 0, 18)
+        statusLbl.Size = UDim2.new(1, 0, 0, 16)
         statusLbl.BackgroundTransparency = 1
         statusLbl.Font = Enum.Font.GothamMedium
-        statusLbl.Text = "Status: Scanning for board..."
-        statusLbl.TextColor3 = Color3.fromRGB(155, 165, 190)
+        statusLbl.Text = "Status: Scanning..."
+        statusLbl.TextColor3 = Color3.fromRGB(160, 172, 200)
         statusLbl.TextSize = 11
         statusLbl.TextXAlignment = Enum.TextXAlignment.Left
 
-        -- Evaluation Bar
+        local boardInfoLbl = Instance.new("TextLabel", body)
+        boardInfoLbl.Size = UDim2.new(1, 0, 0, 15)
+        boardInfoLbl.Position = UDim2.new(0, 0, 0, 17)
+        boardInfoLbl.BackgroundTransparency = 1
+        boardInfoLbl.Font = Enum.Font.Gotham
+        boardInfoLbl.Text = "Board: None | Pieces: 0"
+        boardInfoLbl.TextColor3 = Color3.fromRGB(125, 136, 162)
+        boardInfoLbl.TextSize = 10
+        boardInfoLbl.TextXAlignment = Enum.TextXAlignment.Left
+
         local evalBarBg = Instance.new("Frame", body)
         evalBarBg.Size = UDim2.new(1, 0, 0, 16)
-        evalBarBg.Position = UDim2.new(0, 0, 0, 22)
+        evalBarBg.Position = UDim2.new(0, 0, 0, 36)
         evalBarBg.BackgroundColor3 = Color3.fromRGB(28, 30, 38)
         evalBarBg.BorderSizePixel = 0
         evalBarBg.ClipsDescendants = true
@@ -1929,13 +2043,13 @@ Modules.EvaluationDisplay = (function()
         evalScoreLbl.Text = "0.00 (Equal)"
         evalScoreLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
         evalScoreLbl.TextSize = 10
-        local evalStroke = Instance.new("UIStroke", evalScoreLbl)
-        evalStroke.Color = Color3.fromRGB(10, 10, 14)
-        evalStroke.Thickness = 1.4
+        local es = Instance.new("UIStroke", evalScoreLbl)
+        es.Color = Color3.fromRGB(10, 10, 14)
+        es.Thickness = 1.4
 
         local bestMoveLbl = Instance.new("TextLabel", body)
-        bestMoveLbl.Size = UDim2.new(1, 0, 0, 24)
-        bestMoveLbl.Position = UDim2.new(0, 0, 0, 44)
+        bestMoveLbl.Size = UDim2.new(1, 0, 0, 22)
+        bestMoveLbl.Position = UDim2.new(0, 0, 0, 58)
         bestMoveLbl.BackgroundTransparency = 1
         bestMoveLbl.Font = Enum.Font.GothamBlack
         bestMoveLbl.Text = "Best Move: --"
@@ -1944,8 +2058,8 @@ Modules.EvaluationDisplay = (function()
         bestMoveLbl.TextXAlignment = Enum.TextXAlignment.Left
 
         local metaLbl = Instance.new("TextLabel", body)
-        metaLbl.Size = UDim2.new(1, 0, 0, 18)
-        metaLbl.Position = UDim2.new(0, 0, 0, 68)
+        metaLbl.Size = UDim2.new(1, 0, 0, 16)
+        metaLbl.Position = UDim2.new(0, 0, 0, 81)
         metaLbl.BackgroundTransparency = 1
         metaLbl.Font = Enum.Font.Gotham
         metaLbl.Text = "Depth: 0 | Nodes: 0 | MultiPV: " .. config.MultiPV
@@ -1954,8 +2068,8 @@ Modules.EvaluationDisplay = (function()
         metaLbl.TextXAlignment = Enum.TextXAlignment.Left
 
         local topMovesBox = Instance.new("TextLabel", body)
-        topMovesBox.Size = UDim2.new(1, 0, 0, 88)
-        topMovesBox.Position = UDim2.new(0, 0, 0, 90)
+        topMovesBox.Size = UDim2.new(1, 0, 0, 82)
+        topMovesBox.Position = UDim2.new(0, 0, 0, 101)
         topMovesBox.BackgroundColor3 = Color3.fromRGB(20, 22, 30)
         topMovesBox.Font = Enum.Font.Code
         topMovesBox.Text = "1. --\n2. --\n3. --"
@@ -1965,10 +2079,10 @@ Modules.EvaluationDisplay = (function()
         topMovesBox.TextXAlignment = Enum.TextXAlignment.Left
         topMovesBox.TextYAlignment = Enum.TextYAlignment.Top
         Instance.new("UICorner", topMovesBox).CornerRadius = UDim.new(0, 8)
-        local boxPad = Instance.new("UIPadding", topMovesBox)
-        boxPad.PaddingTop = UDim.new(0, 6)
-        boxPad.PaddingLeft = UDim.new(0, 8)
-        boxPad.PaddingRight = UDim.new(0, 8)
+        local pad = Instance.new("UIPadding", topMovesBox)
+        pad.PaddingTop = UDim.new(0, 6)
+        pad.PaddingLeft = UDim.new(0, 8)
+        pad.PaddingRight = UDim.new(0, 8)
 
         local function makeBtn(text, pos, size, color)
             local b = Instance.new("TextButton", body)
@@ -1983,16 +2097,19 @@ Modules.EvaluationDisplay = (function()
             return b
         end
 
-        local toggleArrowBtn = makeBtn("Arrows: ON", UDim2.new(0, 0, 0, 186), UDim2.new(0.48, 0, 0, 30), Color3.fromRGB(36, 110, 72))
-        local pauseBtn = makeBtn("Pause", UDim2.new(0.52, 0, 0, 186), UDim2.new(0.48, 0, 0, 30))
+        local toggleArrowBtn = makeBtn("Arrows: ON", UDim2.new(0, 0, 0, 190), UDim2.new(0.48, 0, 0, 28), Color3.fromRGB(36, 110, 72))
+        local pauseBtn = makeBtn("Pause", UDim2.new(0.52, 0, 0, 190), UDim2.new(0.48, 0, 0, 28))
 
-        local depthBtn = makeBtn("Depth: " .. config.Depth, UDim2.new(0, 0, 0, 222), UDim2.new(0.48, 0, 0, 30))
-        local multiPvBtn = makeBtn("MultiPV: " .. config.MultiPV, UDim2.new(0.52, 0, 0, 222), UDim2.new(0.48, 0, 0, 30))
+        local depthBtn = makeBtn("Depth: " .. config.Depth, UDim2.new(0, 0, 0, 224), UDim2.new(0.48, 0, 0, 28))
+        local multiPvBtn = makeBtn("MultiPV: " .. config.MultiPV, UDim2.new(0.52, 0, 0, 224), UDim2.new(0.48, 0, 0, 28))
 
-        local turnBtn = makeBtn("Turn: AUTO", UDim2.new(0, 0, 0, 258), UDim2.new(0.48, 0, 0, 30))
-        local rotBtn = makeBtn("Rotate: 0°", UDim2.new(0.52, 0, 0, 258), UDim2.new(0.48, 0, 0, 30))
+        local turnBtn = makeBtn("Turn: AUTO", UDim2.new(0, 0, 0, 258), UDim2.new(0.48, 0, 0, 28))
+        local rotBtn = makeBtn("Rotate: 0°", UDim2.new(0.52, 0, 0, 258), UDim2.new(0.48, 0, 0, 28))
 
-        local rescanBtn = makeBtn("Rescan Nearest Board", UDim2.new(0, 0, 0, 294), UDim2.new(1, 0, 0, 30), Color3.fromRGB(44, 52, 74))
+        local modeBtn = makeBtn("Engine: AUTO", UDim2.new(0, 0, 0, 292), UDim2.new(0.48, 0, 0, 28))
+        local pickBtn = makeBtn("Pick Board", UDim2.new(0.52, 0, 0, 292), UDim2.new(0.48, 0, 0, 28), Color3.fromRGB(64, 54, 110))
+
+        local rescanBtn = makeBtn("Rescan Nearest Board", UDim2.new(0, 0, 0, 326), UDim2.new(1, 0, 0, 28), Color3.fromRGB(44, 52, 74))
 
         toggleArrowBtn.MouseButton1Click:Connect(function()
             config.ShowArrows = not config.ShowArrows
@@ -2034,6 +2151,17 @@ Modules.EvaluationDisplay = (function()
             callbacks.OnRotationChanged()
         end)
 
+        local modeCycle = {AUTO = "LUA", LUA = "LOCAL", LOCAL = "AUTO"}
+        modeBtn.MouseButton1Click:Connect(function()
+            config.BridgeMode = modeCycle[config.BridgeMode] or "AUTO"
+            modeBtn.Text = "Engine: " .. config.BridgeMode
+            callbacks.OnConfigChanged()
+        end)
+
+        pickBtn.MouseButton1Click:Connect(function()
+            callbacks.OnStartPickBoard()
+        end)
+
         rescanBtn.MouseButton1Click:Connect(function()
             callbacks.OnForceRescan()
         end)
@@ -2041,11 +2169,10 @@ Modules.EvaluationDisplay = (function()
         minBtn.MouseButton1Click:Connect(function()
             config.Minimized = not config.Minimized
             body.Visible = not config.Minimized
-            main.Size = config.Minimized and UDim2.new(0, 295, 0, 36) or UDim2.new(0, 295, 0, 382)
-            minBtn.Text = config.Minimized and "+" or "—"
+            main.Size = config.Minimized and UDim2.new(0, 295, 0, 36) or UDim2.new(0, 295, 0, 412)
+            minBtn.Text = config.Minimized and "+" or "-"
         end)
 
-        -- Kéo thả mượt mà trên Mobile & PC
         local dragging, dragInput, dragStart, startPos
         header.InputBegan:Connect(function(input)
             if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
@@ -2062,14 +2189,15 @@ Modules.EvaluationDisplay = (function()
                 dragInput = input
             end
         end)
-        UserInputService.InputChanged:Connect(function(input)
+        TrackConn(UserInputService.InputChanged:Connect(function(input)
             if input == dragInput and dragging then
                 local delta = input.Position - dragStart
                 main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
             end
-        end)
+        end))
 
         Elements.StatusLbl = statusLbl
+        Elements.BoardInfoLbl = boardInfoLbl
         Elements.EvalWhiteFill = evalWhiteFill
         Elements.EvalScoreLbl = evalScoreLbl
         Elements.BestMoveLbl = bestMoveLbl
@@ -2079,20 +2207,27 @@ Modules.EvaluationDisplay = (function()
     end
 
     function Display.SyncRotationLabel(rot)
-        if Elements.RotBtn then
-            Elements.RotBtn.Text = "Rotate: " .. tostring((rot or 0) * 90) .. "°"
-        end
+        if Elements.RotBtn then Elements.RotBtn.Text = "Rotate: " .. tostring((rot or 0) * 90) .. "°" end
     end
 
     function Display.SetStatus(text)
-        if Elements.StatusLbl then
-            Elements.StatusLbl.Text = "Status: " .. tostring(text)
+        if Elements.StatusLbl then Elements.StatusLbl.Text = "Status: " .. tostring(text) end
+    end
+
+    function Display.SetBoardInfo(boardType, pieceCount, turn)
+        if Elements.BoardInfoLbl then
+            Elements.BoardInfoLbl.Text = string.format(
+                "Board: %s | Pieces: %d | Turn: %s",
+                tostring(boardType or "None"),
+                tonumber(pieceCount) or 0,
+                (turn == "b") and "Black" or "White"
+            )
         end
     end
 
     function Display.UpdateAnalysis(result, config)
         if not result or not result.Lines or #result.Lines == 0 then
-            Elements.BestMoveLbl.Text = "Best Move: None (Game Over)"
+            Elements.BestMoveLbl.Text = "Best Move: None"
             Elements.TopMovesBox.Text = "No legal moves available."
             return
         end
@@ -2104,7 +2239,7 @@ Modules.EvaluationDisplay = (function()
         local ratio = 0.5
         local evalText = "0.00 (Equal)"
         if top1.Mate then
-            local m = tonumber(top1.Mate)
+            local m = tonumber(top1.Mate) or 1
             ratio = (m > 0) and 0.96 or 0.04
             evalText = string.format("Mate in %d (%s)", math.abs(m), m > 0 and "White" or "Black")
         else
@@ -2138,11 +2273,12 @@ Modules.EvaluationDisplay = (function()
 end)()
 
 -- ============================================================================
--- MODULE 10: MAIN CONTROLLER (CHỐNG RUNG TWEEN + ĐIỀU PHỐI TOÀN HỆ THỐNG)
+-- MODULE 10: MAIN CONTROLLER
 -- ============================================================================
 Modules.MainController = (function()
     local Controller = {
         Running = true,
+        PickingBoard = false,
         BoardInfo = nil,
         PositionState = Modules.ChessPosition.New(),
         PendingSignature = nil,
@@ -2157,7 +2293,7 @@ Modules.MainController = (function()
         if not Controller.BoardInfo or not Controller.PositionState.Grid then return end
 
         if not Modules.ChessPosition.HasBothKings(Controller.PositionState.Grid) then
-            Modules.EvaluationDisplay.SetStatus("Waiting for valid board (2 Kings)...")
+            Modules.EvaluationDisplay.SetStatus("Need 2 Kings on board (check Rotate/Pick)")
             return
         end
 
@@ -2185,7 +2321,13 @@ Modules.MainController = (function()
         Controller.AutoOriented = false
         Controller.PendingSignature = nil
         Controller.PositionState = Modules.ChessPosition.New()
-        Modules.EvaluationDisplay.SetStatus("Rescanning nearest board...")
+        Modules.EvaluationDisplay.SetStatus("Scanning nearest board...")
+        Modules.EvaluationDisplay.SetBoardInfo("None", 0, "w")
+    end
+
+    function Controller.StartPickBoard()
+        Controller.PickingBoard = true
+        Modules.EvaluationDisplay.SetStatus("Tap/Click directly on the chess board!")
     end
 
     function Controller.Start()
@@ -2215,62 +2357,109 @@ Modules.MainController = (function()
                 Controller.PositionState.BoardSignature = ""
                 Controller.PendingSignature = nil
             end,
+            OnStartPickBoard = function()
+                Controller.StartPickBoard()
+            end,
             OnForceRescan = function()
                 Controller.ForceRescan()
             end
         })
 
-        task.spawn(function()
-            while Controller.Running do
-                if not Modules.Configuration.Paused then
-                    if not Controller.BoardInfo or not Controller.BoardInfo.Container or not Controller.BoardInfo.Container.Parent then
-                        Controller.BoardInfo = Modules.ChessBoardDetector.Detect()
+        -- Lắng nghe click/chạm khi đang dùng chế độ Pick Board
+        TrackConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+            if not Controller.PickingBoard or gameProcessed then return end
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                local cam = Workspace.CurrentCamera
+                if not cam then return end
+                local ray = cam:ViewportPointToRay(input.Position.X, input.Position.Y)
+                local rp = RaycastParams.new()
+                rp.FilterType = Enum.RaycastFilterType.Exclude
+                if LocalPlayer.Character then rp.FilterDescendantsInstances = {LocalPlayer.Character} end
+                local hit = Workspace:Raycast(ray.Origin, ray.Direction * 300, rp)
+                if hit and hit.Instance then
+                    local picked = Modules.ChessBoardDetector.DetectFromClickedPart(hit.Instance)
+                    if picked then
+                        Controller.PickingBoard = false
+                        Modules.ChessAnalyzer.CancelCurrent()
+                        Modules.ChessAnalyzer.ClearCache()
+                        Modules.PieceRecognition.ResetBindings()
+                        Controller.BoardInfo = picked
                         Controller.AutoOriented = false
-                        if Controller.BoardInfo then
-                            Modules.EvaluationDisplay.SetStatus("Detected: " .. Controller.BoardInfo.Type)
-                        else
-                            Modules.EvaluationDisplay.SetStatus("No Chess Board found nearby")
-                        end
-                    end
-
-                    if Controller.BoardInfo then
-                        local grid, pieceCount = Modules.PieceRecognition.ScanBoard(
-                            Controller.BoardInfo,
-                            Modules.Configuration,
-                            not Controller.AutoOriented
-                        )
-
-                        if pieceCount >= 2 then
-                            if not Controller.AutoOriented then
-                                Controller.AutoOriented = true
-                                Modules.EvaluationDisplay.SyncRotationLabel(Modules.Configuration.BoardRotation)
-                            end
-
-                            local sig = Modules.ChessPosition.ComputeSignature(grid)
-                            if sig ~= Controller.PositionState.BoardSignature then
-                                -- Stability Debounce: Đợi quân cờ trượt xong (2 nhịp liên tiếp giống nhau) mới phân tích
-                                if Controller.PendingSignature == sig then
-                                    Controller.PendingSignature = nil
-                                    local changed = Modules.ChessPosition.UpdateFromGrid(
-                                        Controller.PositionState,
-                                        grid,
-                                        Modules.Configuration.TurnOverride
-                                    )
-                                    if changed then
-                                        triggerReanalysis()
-                                    end
-                                else
-                                    Controller.PendingSignature = sig
-                                end
-                            elseif Modules.Configuration.TurnOverride ~= "AUTO" and Controller.PositionState.Turn ~= Modules.Configuration.TurnOverride then
-                                Controller.PositionState.Turn = Modules.Configuration.TurnOverride
-                                triggerReanalysis()
-                            end
-                        else
-                            Modules.EvaluationDisplay.SetStatus(Controller.BoardInfo.Type .. " • Waiting for pieces...")
-                        end
+                        Controller.PendingSignature = nil
+                        Controller.PositionState = Modules.ChessPosition.New()
+                        Modules.EvaluationDisplay.SetStatus("Locked: " .. picked.Type)
+                    else
+                        Modules.EvaluationDisplay.SetStatus("Not a valid board, tap again!")
                     end
                 end
+            end
+        end))
+
+        -- Vòng lặp chính được bảo vệ bằng pcall chống sập luồng
+        task.spawn(function()
+            while Controller.Running do
+                local okLoop, errLoop = pcall(function()
+                    if not Modules.Configuration.Paused and not Controller.PickingBoard then
+                        if not Controller.BoardInfo or not Controller.BoardInfo.Container or not Controller.BoardInfo.Container.Parent then
+                            Controller.BoardInfo = Modules.ChessBoardDetector.Detect()
+                            Controller.AutoOriented = false
+                            if Controller.BoardInfo then
+                                Modules.EvaluationDisplay.SetStatus("Detected: " .. Controller.BoardInfo.Type)
+                            else
+                                Modules.EvaluationDisplay.SetStatus("No Board (try Pick Board)")
+                                Modules.EvaluationDisplay.SetBoardInfo("None", 0, "w")
+                            end
+                        end
+
+                        if Controller.BoardInfo then
+                            local grid, pieceCount = Modules.PieceRecognition.ScanBoard(
+                                Controller.BoardInfo,
+                                Modules.Configuration,
+                                not Controller.AutoOriented
+                            )
+
+                            Modules.EvaluationDisplay.SetBoardInfo(
+                                Controller.BoardInfo.Type,
+                                pieceCount,
+                                Controller.PositionState.Turn
+                            )
+
+                            if pieceCount >= 2 then
+                                if not Controller.AutoOriented then
+                                    Controller.AutoOriented = true
+                                    Modules.EvaluationDisplay.SyncRotationLabel(Modules.Configuration.BoardRotation)
+                                end
+
+                                local sig = Modules.ChessPosition.ComputeSignature(grid)
+                                if sig ~= Controller.PositionState.BoardSignature then
+                                    if Controller.PendingSignature == sig then
+                                        Controller.PendingSignature = nil
+                                        local changed = Modules.ChessPosition.UpdateFromGrid(
+                                            Controller.PositionState,
+                                            grid,
+                                            Modules.Configuration.TurnOverride
+                                        )
+                                        if changed then
+                                            triggerReanalysis()
+                                        end
+                                    else
+                                        Controller.PendingSignature = sig
+                                    end
+                                elseif Modules.Configuration.TurnOverride ~= "AUTO" and Controller.PositionState.Turn ~= Modules.Configuration.TurnOverride then
+                                    Controller.PositionState.Turn = Modules.Configuration.TurnOverride
+                                    triggerReanalysis()
+                                end
+                            else
+                                Modules.EvaluationDisplay.SetStatus("Board found, waiting for pieces...")
+                            end
+                        end
+                    end
+                end)
+
+                if not okLoop then
+                    Modules.EvaluationDisplay.SetStatus("Recovered: " .. string.sub(tostring(errLoop), 1, 28))
+                end
+
                 task.wait(Modules.Configuration.ScanInterval)
             end
         end)
@@ -2281,6 +2470,10 @@ Modules.MainController = (function()
         Modules.ChessAnalyzer.CancelCurrent()
         Modules.ArrowRenderer.Destroy()
         Modules.EvaluationDisplay.Destroy()
+        for _, c in ipairs(ActiveConnections) do
+            pcall(function() c:Disconnect() end)
+        end
+        ActiveConnections = {}
     end
 
     return Controller
